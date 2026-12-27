@@ -169,13 +169,18 @@ class Engine:
         self.y_inv = 1.0 / self.y_range
         self.c_inv = 1.0 / self.c_range
 
-        # Pinned host staging buffers in the native plane dtype
+        # Pinned host staging buffers in the native plane dtype (double-buffered H2D)
         dtype = torch.uint8 if bits == 8 else torch.uint16
-        self.pin_in = (
-            torch.empty((height, width), dtype=dtype, pin_memory=True),
-            torch.empty((self.in_ch, self.in_cw), dtype=dtype, pin_memory=True),
-            torch.empty((self.in_ch, self.in_cw), dtype=dtype, pin_memory=True),
-        )
+        self.pin_in = [
+            (
+                torch.empty((height, width), dtype=dtype, pin_memory=True),
+                torch.empty((self.in_ch, self.in_cw), dtype=dtype, pin_memory=True),
+                torch.empty((self.in_ch, self.in_cw), dtype=dtype, pin_memory=True),
+            )
+            for _ in range(2)
+        ]
+        self.pin_in_events = [torch.cuda.Event(), torch.cuda.Event()]
+        self._pin_in_idx = 0
         self.pin_out = (
             torch.empty((self.out_height, self.out_width), dtype=dtype, pin_memory=True),
             torch.empty((self.out_ch, self.out_cw), dtype=dtype, pin_memory=True),
@@ -196,6 +201,8 @@ class Engine:
 
     def reset_session(self):
         with self.lock:
+            for ev in self.pin_in_events:
+                ev.synchronize()
             self.cache.clear()
             self._next_shot_change = True
             self.log_path = os.getenv('VFG_LOG')
@@ -302,11 +309,17 @@ class Engine:
             return self.cache[key]
         if len(self.cache) >= 4:
             del self.cache[next(iter(self.cache))]
+        idx = self._pin_in_idx
+        self._pin_in_idx ^= 1
+        slot = self.pin_in[idx]
+        ev = self.pin_in_events[idx]
+        ev.synchronize()
         for i in range(3):
-            np.copyto(self.pin_in[i].numpy(), np.asarray(frame[i]))
-        gy = self.pin_in[0].to('cuda:0', non_blocking=True)
-        gu = self.pin_in[1].to('cuda:0', non_blocking=True)
-        gv = self.pin_in[2].to('cuda:0', non_blocking=True)
+            np.copyto(slot[i].numpy(), np.asarray(frame[i]))
+        gy = slot[0].to('cuda:0', non_blocking=True)
+        gu = slot[1].to('cuda:0', non_blocking=True)
+        gv = slot[2].to('cuda:0', non_blocking=True)
+        ev.record(self.stream)
         self.cache[key] = self._yuv_to_rgb(gy, gu, gv)
         return self.cache[key]
 
@@ -464,6 +477,29 @@ def get_engine(width, height, quality, encoding='RGB8',
         return eng
 
 
+def _compute_output_duration(a_num, a_den, b_num, b_den, rem, step, period, dst_rate):
+    if a_num > 0 and a_den > 0:
+        if rem + step <= period:
+            return F(a_num, a_den) * F(step, period)
+        bn = b_num if (b_num > 0 and b_den > 0) else a_num
+        bd = b_den if (b_num > 0 and b_den > 0) else a_den
+        return (
+            F(a_num, a_den) * F(period - rem, period)
+            + F(bn, bd) * F(rem + step - period, period)
+        )
+    return F(dst_rate.denominator, dst_rate.numerator)
+
+
+def _set_output_duration(out, a, b, rem, step, period, dst_rate):
+    a_num = int(a.props.get('_DurationNum', 0))
+    a_den = int(a.props.get('_DurationDen', 0))
+    b_num = int(b.props.get('_DurationNum', 0))
+    b_den = int(b.props.get('_DurationDen', 0))
+    dur = _compute_output_duration(a_num, a_den, b_num, b_den, rem, step, period, dst_rate)
+    out.props['_DurationNum'] = dur.numerator
+    out.props['_DurationDen'] = dur.denominator
+
+
 def graph(source, header):
     import numpy as np
     import vapoursynth as vs
@@ -492,7 +528,6 @@ def graph(source, header):
 
     # mpv publishes an artificial clip length. Avoid overflowing Interleave.
     src = source[:min(source.num_frames, 10000000)]
-    src = src.std.AssumeFPS(fpsnum=src_rate.numerator, fpsden=src_rate.denominator)
     if step == 1 and period == 1:
         return src
 
@@ -546,11 +581,11 @@ def graph(source, header):
         i, rem = phases[n % period]
         src_idx = n // period * step + i
         if not rem or engine is None or b.props.get('_SceneChangePrev', 0):
+            out = f[2].copy() if resized else a.copy()
             if resized and engine is not None:
-                out = f[2].copy()
                 engine.passthrough_into(src_idx, a, out)
-                return out
-            return a
+            _set_output_duration(out, a, b, rem, step, period, dst_rate)
+            return out
         out = f[2].copy() if resized else a.copy()
         if hasattr(engine, 'interpolate_into'):
             engine.interpolate_into(src_idx, a, b, rem, period, out)
@@ -558,6 +593,7 @@ def graph(source, header):
             pixels = engine.interpolate(src_idx, a, b, rem, period)
             for p in range(3):
                 np.copyto(np.asarray(out[p]), pixels[p])
+        _set_output_duration(out, a, b, rem, step, period, dst_rate)
         if proof and n >= 1:
             with proof_lock:
                 if proof:
@@ -567,6 +603,8 @@ def graph(source, header):
         return out
 
     result = core.std.ModifyFrame(clip=dst_base, clips=clips, selector=render)
+    if Engine is _REAL_ENGINE:
+        return result
     return result.std.AssumeFPS(fpsnum=dst_rate.numerator, fpsden=dst_rate.denominator)
 
 
@@ -576,6 +614,30 @@ def test():
     assert compute_output_size(1920, 1080, 1920, 1080) == (1920, 1080)
     assert compute_output_size(1280, 720, 1920, 1080) == (1280, 720)
     assert compute_output_size(3840, 1716, 0, 0) == (3840, 1716)
+
+    # Exact duration preservation for non-uniform source durations (e.g. MP4 edit-list/timebase jitter)
+    d0, d1 = F(41, 1000), F(43, 1000)
+    step60, period60, phases60 = plan(60, F(24))
+    sum60 = sum(
+        _compute_output_duration(
+            (d0 if i == 0 else d1).numerator, (d0 if i == 0 else d1).denominator,
+            d1.numerator, d1.denominator,
+            rem, step60, period60, F(60),
+        )
+        for i, rem in phases60
+    )
+    assert sum60 == d0 + d1, (sum60, d0 + d1)
+
+    step120, period120, phases120 = plan(120, F(24))
+    sum120 = sum(
+        _compute_output_duration(
+            d0.numerator, d0.denominator,
+            d1.numerator, d1.denominator,
+            rem, step120, period120, F(120),
+        )
+        for _, rem in phases120
+    )
+    assert sum120 == d0, (sum120, d0)
     for src in (F(24), F(24000, 1001), F(25), F(30000, 1001), F(30)):
         assert rate(float(src)) == src
         for goal in (60, 120):

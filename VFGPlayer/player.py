@@ -262,8 +262,7 @@ def _resolve_color_meta(fmt, w, h, matrix, transfer, primaries, rng):
     elif transfer in TRANSFER_MAP:
         transfer_s = TRANSFER_MAP[transfer]
     else:
-        # Unknown/unspecified SDR-like transfer (e.g. bt.1886 variants) -> omit explicit override
-        transfer_s = ''
+        return None, f'unsupported color transfer ({transfer})'
 
     if primaries in (0, 2):
         primaries_s = ''
@@ -293,6 +292,7 @@ def classify(fps, samples, return_meta=False):
         return (None, 'unconfirmed film rate', None) if return_meta else (None, 'unconfirmed film rate')
     start = samples[0][0]
     first_fmt = samples[0][1]
+    first_w, first_h = samples[0][2], samples[0][3]
     if first_fmt not in FORMAT_MAP:
         reason = f'unsupported pixel format ({first_fmt})'
         return (None, reason, None) if return_meta else (None, reason)
@@ -302,14 +302,21 @@ def classify(fps, samples, return_meta=False):
         if fmt != first_fmt or interlaced or w % 2 or h % 2:
             reason = 'requires progressive even-sized video'
             return (None, reason, None) if return_meta else (None, reason)
+        if (w, h) != (first_w, first_h):
+            reason = 'midstream resolution change'
+            return (None, reason, None) if return_meta else (None, reason)
+        row_color, err = _resolve_color_meta(fmt, w, h, matrix, transfer, primaries, rng)
+        if err:
+            return (None, err, None) if return_meta else (None, err)
         if color_meta is None:
-            color_meta, err = _resolve_color_meta(fmt, w, h, matrix, transfer, primaries, rng)
-            if err:
-                return (None, err, None) if return_meta else (None, err)
+            color_meta = row_color
+        elif row_color != color_meta:
+            reason = 'midstream color change'
+            return (None, reason, None) if return_meta else (None, reason)
         if abs(stamp - start - F(i) / rate) > F(2, 1000):
             reason = 'irregular timestamps'
             return (None, reason, None) if return_meta else (None, reason)
-    meta = {'encoding': encoding, 'format': first_fmt, **color_meta}
+    meta = {'encoding': encoding, 'format': first_fmt, 'width': first_w, 'height': first_h, **color_meta}
     if return_meta:
         return str(rate), '', meta
     return str(rate), ''
@@ -322,11 +329,13 @@ def inspect_movie(path):
             return None, 'multiple or missing video streams', None
         stream = container.streams.video[0]
         ctx = stream.codec_context
-        frames = []
-        for frame in container.decode(stream):
-            if frame.pts is None:
-                break
-            frames.append((
+        avg_rate = stream.average_rate
+        guessed_rate = getattr(stream, 'guessed_rate', None)
+        if avg_rate and guessed_rate and abs(float(avg_rate) - float(guessed_rate)) > 0.05:
+            return None, 'variable frame rate', None
+
+        def _extract(frame):
+            return (
                 frame.pts * frame.time_base,
                 frame.format.name,
                 frame.width,
@@ -336,10 +345,43 @@ def inspect_movie(path):
                 int(getattr(frame, 'color_trc', ctx.color_trc)),
                 int(getattr(frame, 'color_primaries', ctx.color_primaries)),
                 int(frame.color_range),
-            ))
+            )
+
+        frames = []
+        for frame in container.decode(stream):
+            if frame.pts is None:
+                break
+            frames.append(_extract(frame))
             if len(frames) == 24:
                 break
-        return classify(stream.average_rate or 0, frames, return_meta=True)
+        rate, reason, meta = classify(avg_rate or 0, frames, return_meta=True)
+        if not rate:
+            return None, reason, None
+
+        # Mid-file sanity check for VFR or format/color changes on long seekable clips.
+        if container.duration and container.duration > 20_000_000:
+            try:
+                container.seek(container.duration // 2)
+                mid = []
+                for frame in container.decode(stream):
+                    if frame.pts is None:
+                        break
+                    mid.append(_extract(frame))
+                    if len(mid) == 6:
+                        break
+                if len(mid) >= 4:
+                    mid_rate, _, mid_meta = classify(avg_rate or 0, mid, return_meta=True)
+                    if (
+                        not mid_rate
+                        or mid_meta['format'] != meta['format']
+                        or (mid_meta['width'], mid_meta['height']) != (meta['width'], meta['height'])
+                        or any(mid_meta[k] != meta[k] for k in ('matrix_s', 'transfer_s', 'primaries_s', 'range_s'))
+                    ):
+                        return None, 'midstream format or rate change', None
+            except Exception:
+                pass
+
+        return rate, reason, meta
 
 
 def command(cfg, path, rate, reason='', proof=None, target_override=None,
@@ -354,7 +396,7 @@ def command(cfg, path, rate, reason='', proof=None, target_override=None,
     args = [
         cfg['mpv'], '--no-config', '--load-scripts=no',
         '--interpolation=no', '--video-sync=display-resample',
-        '--initial-audio-sync=yes', '--hr-seek=yes', '--hr-seek-framedrop=no',
+        '--initial-audio-sync=yes', '--hr-seek=yes',
         '--audio-stream-silence=yes', '--framedrop=vo',
     ]
     if start_pos and start_pos > 0:
@@ -387,6 +429,9 @@ def command(cfg, path, rate, reason='', proof=None, target_override=None,
         else:
             env.pop('PYTHONNOUSERSITE', None)
         args.extend(['--hwdec=auto-copy', '--vf=' + format_vf(script_path)])
+        delay_ms = int(cfg.get('audio_delay_ms') or 0)
+        if delay_ms:
+            args.append(f'--audio-delay={delay_ms / 1000.0:.3f}')
         dst_fps = (F(target * 1000, 1001) if F(rate).denominator == 1001 else F(target))
         depth = '10-bit' if encoding == 'RGB10A2' else '8-bit'
         label = 'Starting Maxine…' if ipc_pipe else (
@@ -477,10 +522,13 @@ def preferences(setup):
     panel.pack()
     ttk.Label(panel, text='Movie playback', font=('Segoe UI', 15, 'bold')).pack(anchor='w')
     choices = []
-    for title, options, key in [('Target frame rate', ['60', '120'], 'target'),
-                                ('Model', ['MEDIUM', 'LOW', 'HIGH'], 'quality')]:
+    for title, options, key, state in [
+        ('Target frame rate', ['60', '120'], 'target', 'readonly'),
+        ('Model', ['MEDIUM', 'LOW', 'HIGH'], 'quality', 'readonly'),
+        ('Audio delay (ms)', ['0', '-100', '-200', '-300', '-400', '-500', '100', '200'], 'audio_delay_ms', 'normal'),
+    ]:
         ttk.Label(panel, text=title).pack(anchor='w', pady=(12, 3))
-        box = ttk.Combobox(panel, state='readonly', values=options, width=34)
+        box = ttk.Combobox(panel, state=state, values=options, width=34)
         box.set(str(cfg.get(key, options[0])))
         box.pack()
         choices.append(box)
@@ -488,7 +536,11 @@ def preferences(setup):
     accepted = []
 
     def save():
-        cfg.update(target=int(choices[0].get()), quality=choices[1].get())
+        cfg.update(
+            target=int(choices[0].get()),
+            quality=choices[1].get(),
+            audio_delay_ms=int(choices[2].get() or 0),
+        )
         accepted.append(True)
         root.destroy()
 

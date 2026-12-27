@@ -25,11 +25,6 @@ class Launcher {
     }
 
     static Tuple<string, string> ResolvePythonW() {
-        string localVenv = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, @".venv\Scripts\pythonw.exe");
-        if (File.Exists(localVenv)) {
-            return Tuple.Create(localVenv, "");
-        }
-
         string onPath = FindOnPath("pythonw.exe");
         if (onPath != null) {
             return Tuple.Create(onPath, "");

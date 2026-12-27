@@ -1,6 +1,9 @@
 """Stdlib-only mpv JSON IPC client and drop-rate step-down controller."""
+import ctypes
 import json
+import msvcrt
 import os
+import subprocess
 import time
 
 
@@ -56,10 +59,11 @@ class StepDownController:
 
 
 class MpvIpcClient:
-    """Lightweight synchronous client for mpv's Windows named pipe IPC."""
+    """Bounded synchronous client for mpv's Windows named pipe IPC."""
 
-    def __init__(self, pipe_path):
+    def __init__(self, pipe_path, proc=None):
         self.pipe_path = pipe_path
+        self._proc = proc
         self._handle = None
         self._req_id = 1
         self._buf = b''
@@ -67,6 +71,8 @@ class MpvIpcClient:
     def connect(self, timeout=15.0):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            if self._proc is not None and self._proc.poll() is not None:
+                return False
             try:
                 self._handle = open(self.pipe_path, 'r+b', buffering=0)
                 return True
@@ -82,13 +88,31 @@ class MpvIpcClient:
                 pass
             self._handle = None
 
-    def _send(self, command):
+    def _read_chunk(self, deadline):
+        kernel32 = ctypes.windll.kernel32
+        handle = msvcrt.get_osfhandle(self._handle.fileno())
+        avail = ctypes.c_uint32(0)
+        while time.monotonic() < deadline:
+            if self._proc is not None and self._proc.poll() is not None:
+                raise OSError('mpv exited')
+            ok = kernel32.PeekNamedPipe(
+                ctypes.c_void_p(handle), None, 0, None, ctypes.byref(avail), None
+            )
+            if not ok:
+                raise OSError('IPC pipe closed')
+            if avail.value > 0:
+                return self._handle.read(min(4096, avail.value))
+            time.sleep(0.01)
+        raise TimeoutError('IPC read timed out')
+
+    def _send(self, command, timeout=2.0):
         if self._handle is None:
             return None
         req_id = self._req_id
         self._req_id += 1
         payload = json.dumps({'command': command, 'request_id': req_id}).encode('utf-8') + b'\n'
         self._handle.write(payload)
+        deadline = time.monotonic() + timeout
         while True:
             while b'\n' in self._buf:
                 line, self._buf = self._buf.split(b'\n', 1)
@@ -97,13 +121,13 @@ class MpvIpcClient:
                 msg = json.loads(line.decode('utf-8', errors='replace'))
                 if msg.get('request_id') == req_id:
                     return msg
-            chunk = self._handle.read(4096)
+            chunk = self._read_chunk(deadline)
             if not chunk:
                 raise OSError('IPC pipe closed')
             self._buf += chunk
 
-    def get_property(self, name):
-        resp = self._send(['get_property', name])
+    def get_property(self, name, timeout=2.0):
+        resp = self._send(['get_property', name], timeout=timeout)
         if resp and resp.get('error') == 'success':
             return resp.get('data')
         return None
@@ -111,14 +135,32 @@ class MpvIpcClient:
     def show_text(self, text, duration_ms=3000):
         try:
             self._send(['show-text', text, str(int(duration_ms))])
-        except OSError:
+        except (OSError, TimeoutError):
             pass
 
     def quit(self):
         try:
             self._send(['quit'])
-        except OSError:
+        except (OSError, TimeoutError):
             pass
+
+
+def _stop_mpv(proc, client=None, timeout=5.0):
+    """Gracefully quit mpv, then terminate/kill if it remains unresponsive."""
+    if client is not None:
+        client.quit()
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            return proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                return proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                return proc.poll()
 
 
 def monitor_session(proc, pipe_path, proof_path, target, quality, encoding='RGB8',
@@ -129,7 +171,7 @@ def monitor_session(proc, pipe_path, proof_path, target, quality, encoding='RGB8
                      'target': int|None, 'pos': float, 'code': int|None,
                      'proof_ok': bool, 'startup_ms': int|None}
     """
-    client = MpvIpcClient(pipe_path)
+    client = MpvIpcClient(pipe_path, proc=proc)
     controller = StepDownController(target)
     started = time.monotonic()
     proof_ok = False
@@ -138,12 +180,14 @@ def monitor_session(proc, pipe_path, proof_path, target, quality, encoding='RGB8
     announced_active = False
 
     if not client.connect(timeout=min(15.0, startup_timeout)):
-        # mpv may have exited immediately or pipe failed to open.
         code = proc.poll()
-        if code is None:
-            code = proc.wait()
+        hung = code is None
+        if hung:
+            if on_log:
+                on_log('ipc_connect_timeout', target=target, quality=quality)
+            code = _stop_mpv(proc)
         return {
-            'action': 'retry_original' if code != 0 else 'exit',
+            'action': 'retry_original' if (hung or code != 0) else 'exit',
             'target': None,
             'pos': last_pos,
             'code': code,
@@ -153,13 +197,31 @@ def monitor_session(proc, pipe_path, proof_path, target, quality, encoding='RGB8
 
     try:
         client.show_text('Starting Maxine…', 15000)
+        consecutive_timeouts = 0
         while proc.poll() is None:
             now = time.monotonic()
-            if not proof_ok and os.path.exists(proof_path):
-                proof_ok = True
-                startup_ms = int((now - started) * 1000)
-                if on_log:
-                    on_log('filter_active', target=target, quality=quality, startup_ms=startup_ms)
+            if not proof_ok:
+                if os.path.exists(proof_path):
+                    proof_ok = True
+                    startup_ms = int((now - started) * 1000)
+                    if on_log:
+                        on_log('filter_active', target=target, quality=quality, startup_ms=startup_ms)
+                elif (now - started) > startup_timeout:
+                    if on_log:
+                        on_log('filter_timeout', target=target, quality=quality, pos=last_pos)
+                    code = _stop_mpv(proc, client)
+                    return {
+                        'action': 'retry_original',
+                        'target': None,
+                        'pos': last_pos,
+                        'code': code,
+                        'proof_ok': False,
+                        'startup_ms': None,
+                    }
+                else:
+                    time.sleep(min(0.25, poll_interval))
+                    continue
+
             if proof_ok and not announced_active:
                 announced_active = True
                 depth = '10-bit' if str(encoding).upper() == 'RGB10A2' else '8-bit'
@@ -169,65 +231,62 @@ def monitor_session(proc, pipe_path, proof_path, target, quality, encoding='RGB8
                 )
 
             try:
-                pos = client.get_property('time-pos')
+                pos = client.get_property('time-pos', timeout=5.0)
                 if isinstance(pos, (int, float)) and pos >= 0:
                     if abs(float(pos) - last_pos) > 2.0:
                         controller.reset()
                     last_pos = float(pos)
-                paused = bool(client.get_property('pause'))
+                paused = bool(client.get_property('pause', timeout=5.0))
+                drops = int(client.get_property('frame-drop-count', timeout=5.0) or 0)
+                delayed = int(client.get_property('vo-delayed-frame-count', timeout=5.0) or 0)
+                consecutive_timeouts = 0
+            except TimeoutError:
+                consecutive_timeouts += 1
+                if consecutive_timeouts >= 2:
+                    if on_log:
+                        on_log('ipc_timeout', target=target, quality=quality, pos=round(last_pos, 3))
+                    code = _stop_mpv(proc, client)
+                    return {
+                        'action': 'retry_original',
+                        'target': None,
+                        'pos': last_pos,
+                        'code': code,
+                        'proof_ok': proof_ok,
+                        'startup_ms': startup_ms,
+                    }
+                time.sleep(poll_interval)
+                continue
             except OSError:
                 break
 
-            if not proof_ok and (now - started) > startup_timeout:
+            decision = controller.update(now, drops, paused=paused)
+            if decision != 'stay':
                 if on_log:
-                    on_log('filter_timeout', target=target, quality=quality, pos=last_pos)
-                client.quit()
-                proc.wait(timeout=10)
+                    on_log(
+                        'step_down',
+                        from_target=target,
+                        to_target=decision,
+                        pos=round(last_pos, 3),
+                        drops=drops,
+                        delayed=delayed,
+                    )
+                code = _stop_mpv(proc, client)
                 return {
-                    'action': 'retry_original',
-                    'target': None,
+                    'action': 'step_down',
+                    'target': decision,
                     'pos': last_pos,
-                    'code': proc.returncode,
-                    'proof_ok': False,
-                    'startup_ms': None,
+                    'code': code,
+                    'proof_ok': True,
+                    'startup_ms': startup_ms,
                 }
-
-            if proof_ok:
-                try:
-                    drops = int(client.get_property('frame-drop-count') or 0)
-                    delayed = int(client.get_property('vo-delayed-frame-count') or 0)
-                except OSError:
-                    break
-                decision = controller.update(now, drops, paused=paused)
-                if decision != 'stay':
-                    if on_log:
-                        on_log(
-                            'step_down',
-                            from_target=target,
-                            to_target=decision,
-                            pos=round(last_pos, 3),
-                            drops=drops,
-                            delayed=delayed,
-                        )
-                    client.quit()
-                    try:
-                        proc.wait(timeout=10)
-                    except Exception:
-                        proc.terminate()
-                    return {
-                        'action': 'step_down',
-                        'target': decision,
-                        'pos': last_pos,
-                        'code': proc.returncode,
-                        'proof_ok': True,
-                        'startup_ms': startup_ms,
-                    }
 
             time.sleep(poll_interval)
     finally:
         client.close()
 
-    code = proc.wait()
+    code = proc.poll()
+    if code is None:
+        code = _stop_mpv(proc)
     if code != 0:
         return {
             'action': 'retry_original',
