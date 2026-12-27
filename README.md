@@ -40,6 +40,7 @@ File Explorer (.mkv / .mp4)
 | [VFGPlayer/START-HERE.md](VFGPlayer/START-HERE.md) | Detailed installation, usage, and troubleshooting guide |
 | [VFGPlayer/check.py](VFGPlayer/check.py) | Mock VapourSynth graph indexing verification (`RGB8` & `RGB10A2`) |
 | [VFGPlayer/test_player.py](VFGPlayer/test_player.py) | Unit tests for classification, escaping, smoke gate, IPC recovery, and step-down controller |
+| [ResolveOFX/](ResolveOFX/) | Native C++17 + CUDA OpenFX plugin (`MaxineVFG.ofx`) for DaVinci Resolve |
 | [VFGPlayer-Windows.zip](VFGPlayer-Windows.zip) | Portable source archive containing the 10 `VFGPlayer/` source files |
 | [VFG-Player-Design.docx](VFG-Player-Design.docx) | Original engineering design proposal |
 

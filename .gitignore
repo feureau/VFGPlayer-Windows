@@ -13,6 +13,8 @@ VFGPlayer/preferences.json
 VFGPlayer/setup.log
 VFGPlayer/diagnostics.log
 VFGPlayer/mpv/
+ResolveOFX/build/
+ResolveOFX/*.ofx.bundle/
 *.log
 *.pdb
 
