@@ -6,16 +6,17 @@ Double-click a local MKV or MP4 to play it in mpv with NVIDIA Maxine Video Frame
 
 1. Install current NVIDIA drivers (RTX 40-series or newer), 64-bit [Python 3.12+ x64](https://www.python.org/downloads/windows/) with Tcl/Tk on `PATH`, and a recent [64-bit mpv build](https://mpv.io/installation/) with VapourSynth support. The Windows .NET Framework 4.x compiler (`csc.exe`) must be present.
 2. Extract the whole folder to a permanent writable location such as `C:\VFGPlayer`. Keep mpv's complete distribution in the `mpv` subfolder with `mpv.exe` directly inside it, or select `mpv.exe` when prompted (setup also checks `PATH`).
-3. Double-click `Setup.cmd`. It installs missing dependencies (`nvidia-vfx==0.2.1.0` from `https://pypi.nvidia.com/`, `vapoursynth`, and any missing `torch`/`numpy`/`av`) into system Python without downgrading existing `torch`, runs automated tests, and builds `VFGPlayer.exe` locally.
-4. Choose `60` or `120` fps and `MEDIUM` (or `LOW`) quality, then select **Test and register**. Setup runs a 720p Y4M clip through `mpv` and Maxine and requires the filter to confirm a generated frame before registering. Read `setup.log` in this folder if setup fails.
-5. In **Windows Settings → Apps → Default apps**, choose **VFG Player** for `.mkv` and `.mp4` (or right-click a file → **Open with → Choose another app → VFG Player → Always**).
+3. Double-click `Setup.cmd`. It verifies 64-bit Python 3.12+ (`pythonw.exe`, `tkinter`, and CUDA), installs missing dependencies (`nvidia-vfx==0.2.1.0` from `https://pypi.nvidia.com/`, `vapoursynth`, and any missing `torch`/`numpy`/`av`) into system Python without downgrading existing `torch`, runs automated tests, and builds `VFGPlayer.exe` locally.
+4. Choose `60` or `120` fps, `MEDIUM` (or `LOW`) quality, and optional `Audio delay (ms)`, then select **Test and register**. Setup runs a 720p Y4M clip through `mpv` and Maxine and requires the filter to confirm a generated frame before registering per-user file associations and File Explorer video thumbnails (`IThumbnailProvider` + `PerceivedType = video`). Read `setup.log` in this folder if setup fails.
+5. In **Windows Settings → Apps → Default apps**, choose **VFG Player** for `.mkv` and `.mp4` (or right-click a file → **Open with → Choose another app → VFG Player → Always**). Press `F5` in File Explorer if thumbnails need a refresh.
+6. To re-register file associations/thumbnails or adjust preferences (`Target frame rate`, `Model`, `Audio delay (ms)`) later without re-running full setup, double-click `Register.cmd`.
 
 Do not move this folder after setup. To change locations, run `Remove.cmd`, move the folder, and re-run `Setup.cmd`.
 
 ## Everyday use
 
 - Double-click a movie or drag it onto `VFGPlayer.exe`. The OSD reports `Starting Maxine…` → `Maxine active · <target> fps target · <quality> · <8-bit|10-bit>`, or why playback fell back to original frames. Press `i` in `mpv` to inspect frame rate, display refresh, and dropped frames.
-- Double-click `VFGPlayer.exe` with no movie to change target frame rate or quality for future launches.
+- Double-click `VFGPlayer.exe` with no movie (or run `Register.cmd`) to change target frame rate, quality, or audio delay for future launches.
 - Inputs larger than `1920×1080` (such as 4K) are downscaled proportionally on GPU to fit within 1080p before Maxine interpolation.
 - `Space` pauses, arrow keys seek, `F` switches fullscreen, and `Q` quits. Subtitles and audio stay under `mpv` control (`--video-sync=display-resample`).
 - If frame drops exceed 1% across two consecutive 10-second windows, `ipc.py` automatically steps down `120 → 60 → original` at your current timestamp without changing saved preferences.

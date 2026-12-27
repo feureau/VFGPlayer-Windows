@@ -213,8 +213,10 @@ def registry(remove=False):
             print('No registration for this folder.')
             return
     entry(prog, '', 'VFG movie')
+    entry(prog, 'PerceivedType', 'video')
     entry(prog + r'\Application', 'ApplicationName', APP)
     entry(prog + r'\DefaultIcon', '', f'"{EXE}",0')
+    entry(prog + r'\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}', '', '{9DBD2C50-62AD-11D0-B806-00C04FD706EC}')
     entry(command_key, '', cmd)
     entry(CAP, 'ApplicationName', APP)
     entry(CAP, 'ApplicationDescription', 'Play movies with mpv and NVIDIA Maxine interpolation')
@@ -225,7 +227,8 @@ def registry(remove=False):
     entry(r'Software\RegisteredApplications', APP, CAP)
     if remove:
         for path in (command_key, prog + r'\shell\open', prog + r'\shell', prog + r'\Application',
-                     prog + r'\DefaultIcon', prog, CAP + r'\FileAssociations', CAP, r'Software\VFGPlayer'):
+                     prog + r'\DefaultIcon', prog + r'\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}',
+                     prog + r'\ShellEx', prog, CAP + r'\FileAssociations', CAP, r'Software\VFGPlayer'):
             try:
                 with w.OpenKey(w.HKEY_CURRENT_USER, path) as k:
                     empty = w.QueryInfoKey(k)[:2] == (0, 0)
@@ -515,6 +518,18 @@ def preferences(setup):
         if not candidate:
             raise RuntimeError('No mpv executable selected.')
         cfg['mpv'] = str(Path(candidate).resolve())
+        vf_help = subprocess.run(
+            [cfg['mpv'], '--no-config', '--vf=help'],
+            capture_output=True,
+            text=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=15,
+        )
+        if vf_help.returncode or 'vapoursynth' not in vf_help.stdout.lower():
+            raise RuntimeError(
+                f"Selected mpv.exe ({cfg['mpv']}) does not report VapourSynth filter support. "
+                'Install a 64-bit mpv build with VapourSynth enabled.'
+            )
     root = tk.Tk()
     root.title(APP)
     root.resizable(False, False)
@@ -557,7 +572,8 @@ def preferences(setup):
         messagebox.showinfo(
             APP,
             'Generated a test frame. Choose VFG Player for .mkv and .mp4 in Windows Default apps. '
-            'You can also use Open with > Always.',
+            'You can also use Open with > Always.\n\n'
+            'File Explorer video thumbnails are registered (press F5 in File Explorer if needed).',
         )
         os.startfile('ms-settings:defaultapps?registeredAppUser=VFG%20Player')
 
