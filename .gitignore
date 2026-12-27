@@ -11,6 +11,7 @@ env/
 VFGPlayer/VFGPlayer.exe
 VFGPlayer/preferences.json
 VFGPlayer/setup.log
+VFGPlayer/diagnostics.log
 VFGPlayer/mpv/
 *.log
 *.pdb
