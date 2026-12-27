@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+.venv/
+venv/
+env/
+
+# Build outputs & local runtime state
+VFGPlayer/VFGPlayer.exe
+VFGPlayer/preferences.json
+VFGPlayer/setup.log
+VFGPlayer/mpv/
+*.log
+*.pdb
+
+# Media test files
+*.mkv
+*.mp4
+*.y4m
+
+# Office / lock files
+.~lock.*#
+~$*
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS generated
+Thumbs.db
+ehthumbs.db
+desktop.ini
+.DS_Store
