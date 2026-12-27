@@ -9,7 +9,20 @@ enum class TargetFpsMode : int {
     kManualCadence = 2,
 };
 
+// Resolve may expose the conformed rate in both properties. In that case
+// there is no way to tell native high-rate media from repeated film frames.
+inline double SelectSourceRate(double timeline, double unmapped, double mapped,
+                               double fallback, bool manual) {
+    auto valid = [](double fps) { return std::isfinite(fps) && fps > 0 && fps <= 1000; };
+    if (manual) return fallback;
+    if (valid(unmapped) && std::abs(unmapped - timeline) > 1e-3) return unmapped;
+    if (valid(mapped) && std::abs(mapped - timeline) > 1e-3) return mapped;
+    if (timeline >= 47 && valid(fallback) && fallback < timeline) return fallback;
+    return timeline;
+}
+
 struct FrameMapResult {
+    bool currentIsRight = false;
     double fetchT0 = 0.0;
     double fetchT1 = 0.0;
     float alpha = 0.0f;
@@ -62,6 +75,11 @@ inline FrameMapResult ComputeFrameMapping(
     res.fetchT0 = fetchT0;
     res.fetchT1 = fetchT1;
     res.alpha = alpha;
+    // Resolve samples the conformed picture at the timeline frame center.
+    // At 24 -> 60, phase .6 still belongs to the left picture, while
+    // .8 reaches the next one. A half *source* frame switches too early.
+    if (mode == TargetFpsMode::kFollowTimeline && srcFps < timelineFps)
+        res.currentIsRight = virtualSrcFrame + 0.5 / scale + 1e-6 >= idx0 + 1.0;
 
     if (alpha <= 1e-4f || fetchT0 == fetchT1) {
         res.passthrough = true;
@@ -74,4 +92,18 @@ inline FrameMapResult ComputeFrameMapping(
         res.passthroughTime = fetchT0;
     }
     return res;
+}
+
+// A regular-speed Resolve effect must always include the host picture at
+// exactly outTime. Relative temporal requests can step through original
+// pictures even when the clip has already been conformed to the timeline.
+inline FrameMapResult AnchorTimelinePair(FrameMapResult map, double outTime,
+                                         double minimum, double maximum) {
+    map.passthroughTime = outTime;
+    if (map.passthrough) return map;
+    map.fetchT0 = map.currentIsRight ? outTime - 1.0 : outTime;
+    map.fetchT1 = map.currentIsRight ? outTime : outTime + 1.0;
+    if (map.fetchT0 < minimum || map.fetchT1 > maximum)
+        map.passthrough = true;
+    return map;
 }

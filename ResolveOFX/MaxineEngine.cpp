@@ -13,6 +13,7 @@
 extern void LaunchPackRGBA32FToRGB10A2(void* stream, int width, int height, const float* srcRGBA, uint32_t* dstRGB10A2);
 extern void LaunchUnpackRGB10A2ToRGBA32F(void* stream, int width, int height, const uint32_t* srcRGB10A2, const float* src0RGBA, const float* src1RGBA, float alpha, float* dstRGBA);
 
+extern void LaunchDetectCut(void*, int, int, const float*, const float*, uint32_t*);
 namespace {
 
 constexpr uint32_t kNvcvFmtRGB10A2 = 13;
@@ -112,10 +113,13 @@ MaxineEngine::~MaxineEngine() {
 }
 
 void MaxineEngine::ReleaseEffectLocked() {
+    if (inferenceStream_) cudaStreamSynchronize(inferenceStream_);
     if (effect_ && fnNvVFX_DestroyEffect_) {
         fnNvVFX_DestroyEffect_(effect_);
     }
     effect_ = nullptr;
+    if (ready_) { cudaEventDestroy(ready_); ready_ = nullptr; }
+    if (inferenceStream_) { cudaStreamDestroy(inferenceStream_); inferenceStream_ = nullptr; }
     cfgWidth_ = 0;
     cfgHeight_ = 0;
     cfgQuality_ = -1;
@@ -166,7 +170,7 @@ bool MaxineEngine::EnsureLoaded(std::string* errOut) {
 
     if (!fnNvCVImage_Init_ || !fnNvVFX_CreateEffect_ || !fnNvVFX_DestroyEffect_ ||
         !fnNvVFX_SetU32_ || !fnNvVFX_SetF32_ || !fnNvVFX_SetImage_ ||
-        !fnNvVFX_Load_ || !fnNvVFX_Run_) {
+        !fnNvVFX_SetCudaStream_ || !fnNvVFX_Load_ || !fnNvVFX_Run_) {
         if (errOut) *errOut = "Missing required NvVFX / NvCVImage exports.";
         return false;
     }
@@ -175,9 +179,9 @@ bool MaxineEngine::EnsureLoaded(std::string* errOut) {
     return true;
 }
 
-bool MaxineEngine::EnsureConfigured(int width, int height, int quality, bool autoShotChange, void* cudaStream, std::string* errOut) {
+bool MaxineEngine::EnsureConfigured(int width, int height, int quality, std::string* errOut) {
     if (effect_ && cfgWidth_ == width && cfgHeight_ == height &&
-        cfgQuality_ == quality && cfgAutoShot_ == autoShotChange) {
+        cfgQuality_ == quality) {
         return true;
     }
 
@@ -200,8 +204,13 @@ bool MaxineEngine::EnsureConfigured(int width, int height, int quality, bool aut
         return false;
     }
 
-    if (fnNvVFX_SetCudaStream_ && cudaStream) {
-        fnNvVFX_SetCudaStream_(effect_, "CudaStream", cudaStream);
+    // Changing the bound stream after Load invalidates this Maxine effect.
+    if (cudaStreamCreateWithFlags(&inferenceStream_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ready_, cudaEventDisableTiming) != cudaSuccess ||
+        fnNvVFX_SetCudaStream_(effect_, "CudaStream", inferenceStream_) != 0) {
+        ReleaseEffectLocked();
+        if (errOut) *errOut = "Could not bind Maxine inference stream.";
+        return false;
     }
 
     im0_ = {};
@@ -222,7 +231,7 @@ bool MaxineEngine::EnsureConfigured(int width, int height, int quality, bool aut
     rc |= fnNvVFX_SetU32_(effect_, "InputWidth", static_cast<uint32_t>(width));
     rc |= fnNvVFX_SetU32_(effect_, "InputHeight", static_cast<uint32_t>(height));
     rc |= fnNvVFX_SetU32_(effect_, "Mode", static_cast<uint32_t>(quality));
-    rc |= fnNvVFX_SetU32_(effect_, "AutomaticShotChangeDetectionEnabled", autoShotChange ? 1u : 0u);
+    rc |= fnNvVFX_SetU32_(effect_, "AutomaticShotChangeDetectionEnabled", 0u);
     if (rc != 0) {
         ReleaseEffectLocked();
         if (errOut) *errOut = "NvVFX parameter setup failed before Load.";
@@ -244,7 +253,6 @@ bool MaxineEngine::EnsureConfigured(int width, int height, int quality, bool aut
     cfgWidth_ = width;
     cfgHeight_ = height;
     cfgQuality_ = quality;
-    cfgAutoShot_ = autoShotChange;
     return true;
 }
 
@@ -259,24 +267,48 @@ bool MaxineEngine::InterpolateRGBA32F(
     const float* d_in0,
     const float* d_in1,
     float* d_out,
-    std::string* errOut)
+    std::string* errOut,
+    bool currentIsRight)
 {
     std::lock_guard<std::mutex> lock(mu_);
     if (!EnsureLoaded(errOut)) return false;
-    if (!EnsureConfigured(width, height, quality, autoShotChange, cudaStream, errOut)) return false;
+    if (!EnsureConfigured(width, height, quality, errOut)) return false;
 
-    if (fnNvVFX_SetCudaStream_ && cudaStream) {
-        fnNvVFX_SetCudaStream_(effect_, "CudaStream", cudaStream);
+    // The engine owns one set of scratch surfaces. Resolve can use different
+    // streams across requests, so finish their last use before releasing mu_.
+    const auto stream = inferenceStream_;
+    auto check = [errOut](cudaError_t status) {
+        if (status == cudaSuccess) return true;
+        if (errOut) *errOut = cudaGetErrorString(status);
+        return false;
+    };
+    if (!check(cudaEventRecord(ready_, static_cast<cudaStream_t>(cudaStream))) ||
+        !check(cudaStreamWaitEvent(stream, ready_, 0))) return false;
+    uint32_t cut = 0;
+    if (autoShotChange && !shotChange) {
+        // d_dst_ is unused until inference. Only the decision crosses to the CPU.
+        LaunchDetectCut(stream, width, height, d_in0, d_in1, d_dst_);
+        if (!check(cudaGetLastError()) ||
+            !check(cudaMemcpyAsync(&cut, d_dst_, sizeof(cut), cudaMemcpyDeviceToHost, stream)) ||
+            !check(cudaStreamSynchronize(stream))) return false;
+    }
+    if (cut || shotChange) {
+        // Follow Timeline must preserve Resolve's exact current picture.
+        // Retiming modes pass false to hold the earlier endpoint.
+        return check(cudaMemcpyAsync(d_out, currentIsRight ? d_in1 : d_in0, size_t(width)*height*4*sizeof(float),
+                                     cudaMemcpyDeviceToDevice, stream)) &&
+               check(cudaStreamSynchronize(stream));
     }
 
-    LaunchPackRGBA32FToRGB10A2(cudaStream, width, height, d_in0, d_src0_);
-    LaunchPackRGBA32FToRGB10A2(cudaStream, width, height, d_in1, d_src1_);
+    LaunchPackRGBA32FToRGB10A2(stream, width, height, d_in0, d_src0_);
+    LaunchPackRGBA32FToRGB10A2(stream, width, height, d_in1, d_src1_);
 
     const int rcMult = fnNvVFX_SetU32_(effect_, "FrameMultiplier", 0);
-    const int rcShot = fnNvVFX_SetU32_(effect_, "ShotChange", shotChange ? 1u : 0u);
+    const int rcShot = fnNvVFX_SetU32_(effect_, "ShotChange", 0u);
     const int rcT = fnNvVFX_SetF32_(effect_, "Timestep", timestep);
     const int rcRun = fnNvVFX_Run_(effect_, 0);
     if (rcMult != 0 || rcShot != 0 || rcT != 0 || rcRun != 0) {
+        cudaStreamSynchronize(stream);
         if (errOut) {
             *errOut = "NvVFX_Run failed (mult=" + std::to_string(rcMult) +
                       ", shot=" + std::to_string(rcShot) +
@@ -286,6 +318,6 @@ bool MaxineEngine::InterpolateRGBA32F(
         return false;
     }
 
-    LaunchUnpackRGB10A2ToRGBA32F(cudaStream, width, height, d_dst_, d_in0, d_in1, timestep, d_out);
-    return true;
+    LaunchUnpackRGB10A2ToRGBA32F(stream, width, height, d_dst_, d_in0, d_in1, timestep, d_out);
+    return check(cudaStreamSynchronize(stream)) && check(cudaGetLastError());
 }

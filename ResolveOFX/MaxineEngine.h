@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <cuda_runtime_api.h>
 #include <string>
 
 struct NvCVImageRaw {
@@ -40,7 +41,8 @@ public:
         const float* d_in0,
         const float* d_in1,
         float* d_out,
-        std::string* errOut);
+        std::string* errOut,
+        bool currentIsRight = false);
 
     void Release();
 
@@ -51,7 +53,7 @@ private:
     MaxineEngine& operator=(const MaxineEngine&) = delete;
 
     bool EnsureLoaded(std::string* errOut);
-    bool EnsureConfigured(int width, int height, int quality, bool autoShotChange, void* cudaStream, std::string* errOut);
+    bool EnsureConfigured(int width, int height, int quality, std::string* errOut);
     void ReleaseEffectLocked();
 
     std::mutex mu_;
@@ -60,7 +62,8 @@ private:
     int cfgWidth_ = 0;
     int cfgHeight_ = 0;
     int cfgQuality_ = -1;
-    bool cfgAutoShot_ = true;
+    cudaStream_t inferenceStream_ = nullptr;
+    cudaEvent_t ready_ = nullptr;
 
     uint32_t* d_src0_ = nullptr;
     uint32_t* d_src1_ = nullptr;

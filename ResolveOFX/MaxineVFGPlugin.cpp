@@ -1,6 +1,7 @@
 #include "MaxineVFGPlugin.h"
 
 #include "FrameMapping.h"
+#include "SceneCut.h"
 #include "MaxineEngine.h"
 
 #include "ofxsImageEffect.h"
@@ -17,7 +18,7 @@
 #define kPluginDescription "GPU-accelerated frame rate up-conversion and smooth slow motion using NVIDIA Maxine Video Frame Generation."
 #define kPluginIdentifier "com.VFGPlayer.MaxineVFG"
 #define kPluginVersionMajor 1
-#define kPluginVersionMinor 0
+#define kPluginVersionMinor 3
 
 #define kSupportsTiles false
 #define kSupportsMultiResolution false
@@ -44,7 +45,8 @@ public:
     virtual void processImagesCUDA() override;
     virtual void multiThreadProcessImages(OfxRectI p_ProcWindow) override;
 
-    void setSrcImgs(OFX::Image* src0, OFX::Image* src1) {
+    void setSrcImgs(OFX::Image* src0, OFX::Image* src1, bool currentIsRight) {
+        _currentIsRight = currentIsRight;
         _src0 = src0;
         _src1 = src1;
     }
@@ -60,6 +62,7 @@ private:
     OFX::Image* _src0 = nullptr;
     OFX::Image* _src1 = nullptr;
     float _alpha = 0.0f;
+    bool _currentIsRight = false;
     bool _passthrough = true;
     int _quality = 1;
     bool _autoShotChange = true;
@@ -85,13 +88,26 @@ void MaxineVFGProcessor::processImagesCUDA() {
     std::string err;
     if (!MaxineEngine::Instance().InterpolateRGBA32F(
             _pCudaStream, width, height, _quality, _autoShotChange,
-            _alpha, false, in0, in1, out, &err)) {
+            _alpha, false, in0, in1, out, &err, _currentIsRight)) {
         OFX::Log::print("MaxineVFG fallback to copy: %s\n", err.c_str());
-        LaunchCopyRGBA32F(_pCudaStream, width, height, (_alpha < 0.5f ? in0 : in1), out);
+        LaunchCopyRGBA32F(_pCudaStream, width, height, _currentIsRight ? in1 : in0, out);
     }
 }
 
 void MaxineVFGProcessor::multiThreadProcessImages(OfxRectI p_ProcWindow) {
+    bool hold = _passthrough;
+    if (_autoShotChange && !hold && _src0 && _src1) {
+        const auto bounds = _src0->getBounds();
+        CutStats stats{};
+        for (int i = 0; i < CutStats::count; ++i) {
+            const int x = bounds.x1 + CutStats::x(i, bounds.x2 - bounds.x1);
+            const int y = bounds.y1 + CutStats::y(i, bounds.y2 - bounds.y1);
+            auto a = static_cast<const float*>(_src0->getPixelAddress(x, y));
+            auto b = static_cast<const float*>(_src1->getPixelAddress(x, y));
+            if (a && b) stats.sample(a, b);
+        }
+        hold = stats.cut();
+    }
     for (int y = p_ProcWindow.y1; y < p_ProcWindow.y2; ++y) {
         if (_effect.abort()) break;
         float* dstPix = static_cast<float*>(_dstImg->getPixelAddress(p_ProcWindow.x1, y));
@@ -99,14 +115,14 @@ void MaxineVFGProcessor::multiThreadProcessImages(OfxRectI p_ProcWindow) {
         for (int x = p_ProcWindow.x1; x < p_ProcWindow.x2; ++x) {
             const float* p0 = _src0 ? static_cast<const float*>(_src0->getPixelAddress(x, y)) : nullptr;
             const float* p1 = _src1 ? static_cast<const float*>(_src1->getPixelAddress(x, y)) : p0;
-            if (p0 && p1 && !_passthrough) {
+            if (p0 && p1 && !hold) {
                 const float inv = 1.0f - _alpha;
                 for (int c = 0; c < 4; ++c) {
                     dstPix[c] = p0[c] * inv + p1[c] * _alpha;
                 }
             } else if (p0) {
                 for (int c = 0; c < 4; ++c) {
-                    dstPix[c] = p0[c];
+                    dstPix[c] = (_currentIsRight && p1 ? p1 : p0)[c];
                 }
             } else {
                 for (int c = 0; c < 4; ++c) {
@@ -158,11 +174,8 @@ MaxineVFGPlugin::MaxineVFGPlugin(OfxImageEffectHandle p_Handle)
 
 void MaxineVFGPlugin::updateParamStates(double time) {
     int targetMode = 0;
-    int srcMode = 0;
     m_TargetFpsMode->getValueAtTime(time, targetMode);
-    m_SourceFpsMode->getValueAtTime(time, srcMode);
     m_ManualTargetFps->setEnabled(targetMode != static_cast<int>(TargetFpsMode::kFollowTimeline));
-    m_ManualSourceFps->setEnabled(srcMode != 0);
 }
 
 void MaxineVFGPlugin::changedParam(const OFX::InstanceChangedArgs& p_Args, const std::string& p_ParamName) {
@@ -177,17 +190,25 @@ FrameMapResult MaxineVFGPlugin::computeMappingAt(double time) const {
 
     int srcMode = 0;
     m_SourceFpsMode->getValueAtTime(time, srcMode);
-    double srcFps = (srcMode == 0 && m_SrcClip) ? m_SrcClip->getFrameRate() : 24.0;
-    if (srcMode != 0) {
-        m_ManualSourceFps->getValueAtTime(time, srcFps);
+    double fallback = 24.0;
+    m_ManualSourceFps->getValueAtTime(time, fallback);
+    double unmapped = 0.0;
+    if (!srcMode) {
+        try {
+            unmapped = m_SrcClip->getUnmappedFrameRate();
+        } catch (const std::exception&) {
+            // Some hosts omit the unmapped property or return an error for it.
+        }
     }
+    const double srcFps = SelectSourceRate(timelineFps, unmapped,
+        srcMode ? 0.0 : m_SrcClip->getFrameRate(), fallback, srcMode != 0);
 
     int targetModeInt = 0;
     m_TargetFpsMode->getValueAtTime(time, targetModeInt);
     double manualTargetFps = timelineFps;
     m_ManualTargetFps->getValueAtTime(time, manualTargetFps);
 
-    return ComputeFrameMapping(
+    auto map = ComputeFrameMapping(
         time,
         range.min,
         range.max,
@@ -195,6 +216,11 @@ FrameMapResult MaxineVFGPlugin::computeMappingAt(double time) const {
         srcFps,
         static_cast<TargetFpsMode>(targetModeInt),
         manualTargetFps);
+    if (targetModeInt == static_cast<int>(TargetFpsMode::kFollowTimeline)) {
+        if (srcFps >= timelineFps) map.passthrough = true;
+        return AnchorTimelinePair(map, time, range.min, range.max);
+    }
+    return map;
 }
 
 void MaxineVFGPlugin::getFramesNeeded(const OFX::FramesNeededArguments& p_Args, OFX::FramesNeededSetter& p_Setter) {
@@ -232,8 +258,14 @@ void MaxineVFGPlugin::render(const OFX::RenderArguments& p_Args) {
             src0.reset(m_SrcClip->fetchImage(p_Args.time));
         }
     } else {
-        src0.reset(m_SrcClip->fetchImage(map.fetchT0));
-        src1.reset(m_SrcClip->fetchImage(map.fetchT1));
+        // Request the exact host frame first, even for the second half of a pair.
+        if (map.currentIsRight) {
+            src1.reset(m_SrcClip->fetchImage(map.fetchT1));
+            src0.reset(m_SrcClip->fetchImage(map.fetchT0));
+        } else {
+            src0.reset(m_SrcClip->fetchImage(map.fetchT0));
+            src1.reset(m_SrcClip->fetchImage(map.fetchT1));
+        }
         if (!src0 && src1) {
             src0 = std::move(src1);
             passthrough = true;
@@ -258,7 +290,7 @@ void MaxineVFGPlugin::render(const OFX::RenderArguments& p_Args) {
 
     MaxineVFGProcessor proc(*this);
     proc.setDstImg(dst.get());
-    proc.setSrcImgs(src0.get(), src1.get());
+    proc.setSrcImgs(src0.get(), src1.get(), map.currentIsRight && !passthrough);
     proc.setGPURenderArgs(p_Args);
     proc.setRenderWindow(p_Args.renderWindow);
     proc.setParams(map.alpha, passthrough, quality, autoShot);
@@ -324,17 +356,17 @@ void MaxineVFGPluginFactory::describeInContext(OFX::ImageEffectDescriptor& p_Des
 
     auto* srcMode = p_Desc.defineChoiceParam(kParamSourceFpsMode);
     srcMode->setLabel("Source Frame Rate");
-    srcMode->setHint("Auto reads the clip frame rate from Resolve; Manual overrides it.");
+    srcMode->setHint("Auto checks original and mapped OFX rates. If both match a 47+ fps timeline, it uses the fallback below.");
     srcMode->appendOption("Auto (Clip FPS)");
     srcMode->appendOption("Manual");
     srcMode->setDefault(0);
     page->addChild(*srcMode);
 
     auto* manualSrc = p_Desc.defineDoubleParam(kParamManualSourceFps);
-    manualSrc->setLabel("Manual Source FPS");
-    manualSrc->setHint("Original clip frame rate used when Source Frame Rate is set to Manual.");
+    manualSrc->setLabel("Manual / Auto Fallback FPS");
+    manualSrc->setHint("Set this to the original media rate when Resolve only reports the timeline rate. For native high-rate footage set it to the timeline rate.");
     manualSrc->setDefault(24.0);
-    manualSrc->setRange(1.0, 120.0);
+    manualSrc->setRange(1.0, 240.0);
     manualSrc->setDisplayRange(12.0, 60.0);
     manualSrc->setIncrement(0.01);
     page->addChild(*manualSrc);
@@ -350,7 +382,7 @@ void MaxineVFGPluginFactory::describeInContext(OFX::ImageEffectDescriptor& p_Des
 
     auto* autoShot = p_Desc.defineBooleanParam(kParamAutoShotChange);
     autoShot->setLabel("Auto Scene Cut Detection");
-    autoShot->setHint("Avoids warping across hard cuts.");
+    autoShot->setHint("Follow Timeline keeps the original timeline picture at a cut. Retiming modes hold the previous source picture.");
     autoShot->setDefault(true);
     page->addChild(*autoShot);
 }

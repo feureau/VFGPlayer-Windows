@@ -1,7 +1,24 @@
 #include <cuda_runtime.h>
 #include <cstdint>
+#include "SceneCut.h"
 
 namespace {
+__global__ void DetectCut(int w, int h, const float* a, const float* b, uint32_t* flag) {
+    __shared__ CutStats stats[256];
+    const int tid = threadIdx.x;
+    CutStats local{};
+    for (int i = tid; i < CutStats::count; i += 256) {
+        const size_t off = (size_t(CutStats::y(i, h)) * w + CutStats::x(i, w)) * 4;
+        local.sample(a + off, b + off);
+    }
+    stats[tid] = local;
+    for (int step = 128; step; step /= 2) {
+        __syncthreads();
+        if (tid < step) stats[tid].add(stats[tid + step]);
+    }
+    if (!tid) *flag = stats[0].cut();
+}
+
 
 __device__ __forceinline__ uint32_t FloatToU10(float v) {
     if (v < 0.0f) v = 0.0f;
@@ -62,6 +79,10 @@ __global__ void UnpackRGB10A2ToRGBA32FKernel(
 }
 
 }  // namespace
+
+void LaunchDetectCut(void* stream, int w, int h, const float* a, const float* b, uint32_t* flag) {
+    DetectCut<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(w, h, a, b, flag);
+}
 
 void LaunchCopyRGBA32F(void* stream, int width, int height, const float* src, float* dst) {
     dim3 threads(16, 16);
