@@ -107,3 +107,11 @@ inline FrameMapResult AnchorTimelinePair(FrameMapResult map, double outTime,
         map.passthrough = true;
     return map;
 }
+
+// Compute interpolation alpha from an observed repeat-run length (handles
+// trimmed 3:2 pulldown, 120 fps, and animation-on-2s cleanly).
+inline float ComputeRunAlpha(int offset, int runLen) {
+    if (offset <= 0 || runLen <= 1) return 0.0f;
+    if (offset >= runLen) return 1.0f;
+    return static_cast<float>(offset) / static_cast<float>(runLen);
+}

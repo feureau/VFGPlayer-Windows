@@ -1,9 +1,17 @@
 #pragma once
 
+#include "SceneCut.h"
+
 #include <cstdint>
+#include <memory>
 #include <mutex>
-#include <cuda_runtime_api.h>
 #include <string>
+#include <vector>
+
+struct CUstream_st;
+typedef struct CUstream_st* cudaStream_t;
+struct CUevent_st;
+typedef struct CUevent_st* cudaEvent_t;
 
 struct NvCVImageRaw {
     uint32_t width;
@@ -30,6 +38,15 @@ class MaxineEngine {
 public:
     static MaxineEngine& Instance();
 
+    bool FramesIdenticalCUDA(
+        void* cudaStream,
+        int width,
+        int height,
+        const float* d_a,
+        int aRowBytes,
+        const float* d_b,
+        int bRowBytes);
+
     bool InterpolateRGBA32F(
         void* cudaStream,
         int width,
@@ -42,39 +59,50 @@ public:
         const float* d_in1,
         float* d_out,
         std::string* errOut,
-        bool currentIsRight = false);
+        bool currentIsRight = false,
+        float cutSensitivity = 0.5f,
+        int in0RowBytes = 0,
+        int in1RowBytes = 0,
+        int outRowBytes = 0,
+        double timelineTime = -1e9);
 
     void Release();
 
 private:
+    struct Slot {
+        int width = 0;
+        int height = 0;
+        int quality = -1;
+        uint64_t lastUsedTick = 0;
+
+        void* effect = nullptr;
+        cudaStream_t inferenceStream = nullptr;
+        cudaEvent_t ready = nullptr;
+        uint32_t* d_src0 = nullptr;
+        uint32_t* d_src1 = nullptr;
+        uint32_t* d_dst = nullptr;
+        NvCVImageRaw im0{};
+        NvCVImageRaw im1{};
+        NvCVImageRaw imd{};
+    };
+
     MaxineEngine() = default;
     ~MaxineEngine();
     MaxineEngine(const MaxineEngine&) = delete;
     MaxineEngine& operator=(const MaxineEngine&) = delete;
 
     bool EnsureLoaded(std::string* errOut);
-    bool EnsureConfigured(int width, int height, int quality, std::string* errOut);
-    void ReleaseEffectLocked();
+    Slot* GetOrCreateSlot(int width, int height, int quality, std::string* errOut);
+    void DestroySlot(Slot& slot);
 
     std::mutex mu_;
     bool libsLoaded_ = false;
-    void* effect_ = nullptr;
-    int cfgWidth_ = 0;
-    int cfgHeight_ = 0;
-    int cfgQuality_ = -1;
-    cudaStream_t inferenceStream_ = nullptr;
-    cudaEvent_t ready_ = nullptr;
+    uint64_t useTick_ = 0;
+    std::vector<std::unique_ptr<Slot>> slots_;
+    FrameProbeResult* d_probe_ = nullptr;
+    cudaStream_t probeStream_ = nullptr;
+    cudaEvent_t probeReady_ = nullptr;
 
-    uint32_t* d_src0_ = nullptr;
-    uint32_t* d_src1_ = nullptr;
-    uint32_t* d_dst_ = nullptr;
-    size_t allocPixels_ = 0;
-
-    NvCVImageRaw im0_{};
-    NvCVImageRaw im1_{};
-    NvCVImageRaw imd_{};
-
-    // Function pointers
     int (*fnNvCVImage_Init_)(NvCVImageRaw*, uint32_t, uint32_t, int32_t, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = nullptr;
     int (*fnNvVFX_CreateEffect_)(const char*, void**) = nullptr;
     void (*fnNvVFX_DestroyEffect_)(void*) = nullptr;

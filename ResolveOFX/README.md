@@ -5,13 +5,15 @@ Native C++17 + CUDA OpenFX (`OFX`) plugin wrapping NVIDIA Maxine `VideoFrameGene
 ## Features
 
 - **Target Frame Rate** (`Follow Timeline` by default):
-  - **Follow Timeline:** Automatically matches the Resolve timeline frame rate (e.g., `24` / `23.976` fps clip on a `60` or `120` fps timeline).
+  - **Follow Timeline:** Automatically scans the local timeline neighborhood on GPU to detect the real repeat-run cadence (handling trimmed `3:2` pulldown clips, `120` fps timelines, and animation on 2s without phase mismatch).
   - **Manual (Slow Motion):** Smooth AI slow motion using `Manual Target FPS` (e.g., `24` fps clip with `120` target = 5× slow motion).
   - **Manual (Custom Cadence):** Quantizes output to a custom intermediate cadence (`Manual Target FPS`).
 - **Source Frame Rate:** `Auto (Clip FPS)` by default, or `Manual` override.
-- **Quality:** `Low`, `Medium` (default), `High`.
-- **Auto Scene Cut Detection:** Avoids warping across hard cuts.
-- **Zero-copy CUDA pipeline:** Converts Resolve's `RGBA32F` GPU buffer to `RGB10A2` on a dedicated CUDA stream that waits for Resolve's input, runs `NvVFX_Run`, and unpacks back to `RGBA32F`.
+- **Quality:** `Low`, `Medium`, `High` (default).
+- **Auto Scene Cut Detection & Controls:** Avoids warping across hard cuts (preserving Resolve's current frame in Follow Timeline or holding the previous source frame in retiming modes), automatically passes through identical/static frames, and provides **Scene Cut Sensitivity** (for subtle or letterboxed cuts) plus a keyframeable **Force Scene Cut** override.
+- **Zero-copy HDR & wide-gamut CUDA pipeline:** Respects Resolve's `rowBytes` stride, preserves `< 0` and `> 1.0` HDR headroom when packing/unpacking `RGB10A2` on GPU, caches up to 3 `(width, height, quality)` TensorRT slots, and signals `ShotChange` across cuts and timeline jumps.
+
+> **Playback tip:** `High` quality averages ~58 ms/frame at 1080p on an RTX 4070 SUPER (~17 fps uncached), whereas `Medium` averages ~8 ms/frame (~125 fps). Enable **Playback → Render Cache → Smart** in Resolve when previewing `High` on a 60 fps timeline, or preview in `Medium` and switch to `High` for final render.
 
 ## Build & Install
 
