@@ -41,10 +41,46 @@ __global__ void DetectCut(
     if (!tid) {
         uint32_t flags = 0;
         if (stats[0].cut(sensitivity)) flags |= 1u;
-        if (stats[0].identical()) flags |= 2u;
+        flags |= 2u; // FullProbe clears this for any unequal RGBA pixel.
         out->flags = flags;
-        out->minVal = stats[0].minVal;
-        out->maxVal = stats[0].maxVal;
+        out->minVal = 0.f;
+        out->maxVal = 1.f;
+    }
+}
+
+// Reduce each block before updating the shared result. Negative IEEE floats
+// have increasing unsigned bit patterns as their magnitudes increase.
+__global__ void FullProbe(int w, int h, const float* a, int ar, const float* b, int br,
+                          FrameProbeResult* out) {
+    __shared__ float lows[256], highs[256];
+    int t = threadIdx.x;
+    float lo = -0.f, hi = 1.f;
+    bool changed = false;
+    for (size_t i = blockIdx.x * 256 + t; i < size_t(w) * h; i += gridDim.x * 256) {
+        int y = int(i / w), x = int(i % w);
+        auto p = RowPtr(a, ar, y) + x * 4;
+        auto q = RowPtr(b, br, y) + x * 4;
+        for (int c = 0; c < 4; ++c) {
+            changed |= p[c] != q[c];
+            if (c < 3) {
+                lo = fminf(lo, fminf(p[c], q[c]));
+                hi = fmaxf(hi, fmaxf(p[c], q[c]));
+            }
+        }
+    }
+    lows[t] = lo;
+    highs[t] = hi;
+    if (__syncthreads_or(changed) && !t) atomicAnd(&out->flags, ~2u);
+    for (int step = 128; step; step /= 2) {
+        if (t < step) {
+            lows[t] = fminf(lows[t], lows[t + step]);
+            highs[t] = fmaxf(highs[t], highs[t + step]);
+        }
+        __syncthreads();
+    }
+    if (!t) {
+        if (lows[0] < 0) atomicMax(reinterpret_cast<unsigned*>(&out->minVal), __float_as_uint(lows[0]));
+        if (highs[0] > 1) atomicMax(reinterpret_cast<unsigned*>(&out->maxVal), __float_as_uint(highs[0]));
     }
 }
 
@@ -130,6 +166,65 @@ __global__ void UnpackRGB10A2ToRGBA32FKernel(
 
 }  // namespace
 
+// Cadence probes only need equality. Stop each block at its first difference.
+__global__ void Compare(int w, int h, const float* a, int ar, const float* b, int br,
+                        unsigned* changed) {
+    for (size_t base = blockIdx.x * 256; base < size_t(w) * h; base += gridDim.x * 256) {
+        size_t i = base + threadIdx.x;
+        bool different = false;
+        if (i < size_t(w) * h) {
+            int y = int(i / w), x = int(i % w);
+            auto p = RowPtr(a, ar, y) + x * 4;
+            auto q = RowPtr(b, br, y) + x * 4;
+            for (int c = 0; c < 4; ++c) different |= p[c] != q[c];
+        }
+        if (__syncthreads_or(different)) {
+            if (!threadIdx.x) atomicExch(changed, 1u);
+            break;
+        }
+    }
+}
+
+// Diagnostic fingerprints use the same fixed grid for every temporal fetch.
+// Keep this independent from Compare's exact, early-exit equality test.
+__global__ void TracePair(int w, int h, const float* a, int ar, const float* b, int br,
+                          unsigned* result) {
+    unsigned ha = 2166136261u, hb = ha;
+    float rgb = 0, alpha = 0;
+    for (int i = threadIdx.x; i < CutStats::count; i += blockDim.x) {
+        int x = CutStats::x(i,w), y = CutStats::y(i,h);
+        auto p = RowPtr(a,ar,y) + 4*x;
+        auto q = RowPtr(b,br,y) + 4*x;
+        for (int c = 0; c < 4; ++c) {
+            ha = (ha ^ __float_as_uint(p[c])) * 16777619u;
+            hb = (hb ^ __float_as_uint(q[c])) * 16777619u;
+            float delta = fabsf(p[c] - q[c]);
+            if (c < 3) rgb = fmaxf(rgb, delta);
+            else alpha = fmaxf(alpha, delta);
+        }
+    }
+    // Fold high float bits down before summation so uniform black and
+    // white grids cannot cancel modulo 2^32 across 256 identical lanes.
+    ha ^= ha >> 16;
+    hb ^= hb >> 16;
+    ha = (ha * 0x7feb352du) ^ threadIdx.x;
+    hb = (hb * 0x7feb352du) ^ threadIdx.x;
+    atomicAdd(result + 1, ha ^ (ha >> 15));
+    atomicAdd(result + 2, hb ^ (hb >> 15));
+    atomicMax(result + 3, __float_as_uint(rgb));
+    atomicMax(result + 4, __float_as_uint(alpha));
+}
+
+void LaunchTracePair(void* stream, int w, int h, const float* a, int ar,
+                     const float* b, int br, unsigned* result) {
+    TracePair<<<1,256,0,static_cast<cudaStream_t>(stream)>>>(w,h,a,ar,b,br,result);
+}
+
+void LaunchCompare(void* stream, int w, int h, const float* a, int ar,
+                   const float* b, int br, unsigned* changed) {
+    Compare<<<1024,256,0,static_cast<cudaStream_t>(stream)>>>(w,h,a,ar,b,br,changed);
+}
+
 void LaunchDetectCut(
     void* stream,
     int w,
@@ -143,6 +238,25 @@ void LaunchDetectCut(
 {
     DetectCut<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         w, h, a, aRowBytes, b, bRowBytes, sensitivity, d_out);
+    FullProbe<<<1024, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        w, h, a, aRowBytes, b, bRowBytes, d_out);
+}
+
+__global__ void WindowCopy(int w, int h, const float* src, int sr, int sw, int sh,
+                           int dx, int dy, float* dst, int dr) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    int sx = x + dx, sy = y + dy;
+    bool inside = unsigned(sx) < unsigned(sw) && unsigned(sy) < unsigned(sh);
+    for (int c = 0; c < 4; ++c)
+        RowPtr(dst,dr,y)[4*x+c] = inside ? RowPtr(src,sr,sy)[4*sx+c] : 0.f;
+}
+
+void LaunchWindowCopy(void* stream, int w, int h, const float* src, int sr, int sw, int sh,
+                      int dx, int dy, float* dst, int dr) {
+    WindowCopy<<<dim3((w+15)/16,(h+15)/16), dim3(16,16), 0, static_cast<cudaStream_t>(stream)>>>(
+        w,h,src,sr,sw,sh,dx,dy,dst,dr);
 }
 
 void LaunchCopyRGBA32F(

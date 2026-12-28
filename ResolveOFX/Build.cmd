@@ -38,8 +38,8 @@ if not exist "%OFX_ROOT%\OpenFX-1.4\include\ofxCore.h" (
 set "BUILD=build"
 set "OBJ=%BUILD%\obj"
 set "WIN64=%BUILD%\MaxineVFG.ofx.bundle\Contents\Win64"
-if exist "%BUILD%" rmdir /s /q "%BUILD%"
-mkdir "%OBJ%" "%WIN64%\nvvfx_libs" || exit /b 1
+if not exist "%OBJ%" mkdir "%OBJ%" || exit /b 1
+if not exist "%WIN64%\nvvfx_libs" mkdir "%WIN64%\nvvfx_libs" || exit /b 1
 
 echo [1/4] Compiling CUDA kernels...
 "%NVCC%" -std=c++17 -O2 -Xcompiler "/MD /EHsc" -c CudaKernel.cu -o "%OBJ%\CudaKernel.obj" || exit /b 1
@@ -57,7 +57,7 @@ cl %CXXFLAGS% /c "%OFX_ROOT%\Support\Library\ofxsPropertyValidation.cpp" /Fo"%OB
 cl %CXXFLAGS% /c MaxineEngine.cpp /Fo"%OBJ%\MaxineEngine.obj" || exit /b 1
 cl %CXXFLAGS% /c MaxineVFGPlugin.cpp /Fo"%OBJ%\MaxineVFGPlugin.obj" || exit /b 1
 
-link /nologo /DLL /OUT:"%WIN64%\MaxineVFG.ofx" "%OBJ%\*.obj" /LIBPATH:"%CUDA_LIB%" cudart_static.lib kernel32.lib user32.lib || exit /b 1
+link /nologo /DLL /OUT:"%WIN64%\MaxineVFG.ofx" "%OBJ%\CudaKernel.obj" "%OBJ%\MaxineEngine.obj" "%OBJ%\MaxineVFGPlugin.obj" "%OBJ%\ofxsCore.obj" "%OBJ%\ofxsImageEffect.obj" "%OBJ%\ofxsInteract.obj" "%OBJ%\ofxsLog.obj" "%OBJ%\ofxsMultiThread.obj" "%OBJ%\ofxsParams.obj" "%OBJ%\ofxsProperty.obj" "%OBJ%\ofxsPropertyValidation.obj" /LIBPATH:"%CUDA_LIB%" cudart_static.lib kernel32.lib user32.lib || exit /b 1
 
 echo [3/4] Copying Maxine VFX runtime DLLs...
 for /f "delims=" %%D in ('python -c "import nvvfx, pathlib; print(pathlib.Path(nvvfx.__file__).parent / 'libs')"') do set "NVVFX_LIBS=%%D"
@@ -68,7 +68,8 @@ if not exist "%NVVFX_LIBS%\NVVideoEffects.dll" (
 copy /y "%NVVFX_LIBS%\*.dll" "%WIN64%\nvvfx_libs\" >nul || exit /b 1
 
 echo [4/4] Building and running standalone C++/CUDA test...
-cl %CXXFLAGS% test_maxine_ofx.cpp "%OBJ%\MaxineEngine.obj" "%OBJ%\CudaKernel.obj" /Fe:"%BUILD%\test_maxine_ofx.exe" /link /LIBPATH:"%CUDA_LIB%" cudart_static.lib kernel32.lib user32.lib || exit /b 1
+cl %CXXFLAGS% /Fo"%BUILD%\test_maxine_ofx.obj" test_maxine_ofx.cpp "%OBJ%\MaxineEngine.obj" "%OBJ%\CudaKernel.obj" /Fe:"%BUILD%\test_maxine_ofx.exe" /link /LIBPATH:"%CUDA_LIB%" cudart_static.lib kernel32.lib user32.lib || exit /b 1
+set "MAXINE_VFG_LIBS=%CD%\%WIN64%\nvvfx_libs"
 "%BUILD%\test_maxine_ofx.exe" || exit /b 1
 
 echo.

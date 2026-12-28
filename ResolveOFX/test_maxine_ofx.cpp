@@ -1,4 +1,5 @@
 #include "FrameMapping.h"
+#include "RenderTrace.h"
 #include "SceneCut.h"
 #include <fcntl.h>
 #include <io.h>
@@ -19,6 +20,9 @@
             std::exit(1);                                                         \
         }                                                                         \
     } while (0)
+
+extern void LaunchWindowCopy(void*, int, int, const float*, int, int, int, int, int, float*, int);
+extern void LaunchDetectCut(void*, int, int, const float*, int, const float*, int, float, FrameProbeResult*);
 
 namespace {
 
@@ -136,6 +140,16 @@ void TestMaxineGpu() {
     CHECK(cudaStreamCreate(&stream) == cudaSuccess);
 
     std::string err;
+    // Clip and zero-fill a shifted input without touching the rest of the output.
+    CHECK(cudaMemset(dout, 0, bytesPerFrame) == cudaSuccess);
+    LaunchWindowCopy(stream, 4, 2, d1 + W*4, -W*16, 2, 2, -1, 0, dout, W*16);
+    CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
+    std::vector<float> window(floatsPerFrame);
+    CHECK(cudaMemcpy(window.data(), dout, bytesPerFrame, cudaMemcpyDeviceToHost) == cudaSuccess);
+    for (int y = 0; y < 2; ++y)
+        for (int x = 0; x < 5; ++x)
+            CHECK(window[(y*W+x)*4] == ((x == 1 || x == 2) ? 1.f : 0.f));
+
     // Query the same hard cut out of order, as Resolve can do when scrubbing.
     std::vector<float> held(floatsPerFrame);
     for (float phase : {0.8f, 0.2f, 0.6f, 0.4f, 0.8f}) {
@@ -214,13 +228,6 @@ void TestMaxineGpu() {
         CHECK(!subtle.cut(0.2f) && subtle.cut(0.85f));
     }
 
-    // ComputeRunAlpha checks (trimmed 3:2 pulldown, 120 fps, animation-on-2s).
-    CHECK(Near(ComputeRunAlpha(0, 3), 0.0f));
-    CHECK(Near(ComputeRunAlpha(1, 3), 1.0f / 3.0f));
-    CHECK(Near(ComputeRunAlpha(2, 3), 2.0f / 3.0f));
-    CHECK(Near(ComputeRunAlpha(1, 2), 0.5f));
-    CHECK(Near(ComputeRunAlpha(2, 5), 0.4f));
-
     // HDR > 1.0 preservation check (0.0 -> 4.0 must not clamp to 1.0).
     {
         std::vector<float> hdr1(floatsPerFrame, 4.0f);
@@ -276,6 +283,44 @@ void TestMaxineGpu() {
         cudaFree(dpout);
     }
     MaxineEngine::Instance().Release();
+    // Recreate device resources after release. Pixel zero lies outside the cut grid.
+    CHECK(cudaMemcpy(d1, h0.data(), bytesPerFrame, cudaMemcpyHostToDevice) == cudaSuccess);
+    auto& engine = MaxineEngine::Instance();
+    CHECK(engine.FramesIdenticalCUDA(stream,W,H,d0,0,d1,0));
+    ComparisonTrace pair;
+    CHECK(engine.FramesIdenticalCUDA(stream,W,H,d0,0,d1,0,&pair));
+    CHECK(std::string(pair.status) == "equal" && pair.current == pair.neighbor);
+    ComparisonTrace solo;
+    CHECK(engine.FramesIdenticalCUDA(stream,W,H,d0,0,d0,0,&solo));
+    CHECK(solo.current == pair.current);
+    CHECK(pair.maxRGB == 0 && pair.maxAlpha == 0);
+    for (float value : {2.f, -3.f, 0.f}) {
+        float pixel[] = {value, 0, 0, value == 0 ? .5f : 1.f};
+        CHECK(cudaMemcpy(d1,pixel,sizeof(pixel),cudaMemcpyHostToDevice) == cudaSuccess);
+        CHECK(!engine.FramesIdenticalCUDA(stream,W,H,d0,0,d1,0,&pair));
+        CHECK(std::string(pair.status) == "different");
+    }
+    CHECK(cudaMemcpy(d1,h1.data(),bytesPerFrame,cudaMemcpyHostToDevice) == cudaSuccess);
+    const float extreme[] = {-4.f, 32.f, 0.f, 1.f};
+    CHECK(cudaMemcpy(d1,extreme,sizeof(extreme),cudaMemcpyHostToDevice) == cudaSuccess);
+    FrameProbeResult probe{};
+    auto deviceProbe = reinterpret_cast<FrameProbeResult*>(dout);
+    LaunchDetectCut(stream,W,H,d0,W*16,d1,W*16,.5f,deviceProbe);
+    CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
+    CHECK(cudaMemcpy(&probe,deviceProbe,sizeof(probe),cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(probe.minVal == -4.f && probe.maxVal == 32.f);
+    CHECK(cudaMemcpy(d1,h1.data(),bytesPerFrame,cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(!engine.FramesIdenticalCUDA(stream,W,H,d0,0,d1,0,&pair));
+    CHECK(pair.current != pair.neighbor && pair.maxRGB == 1 && pair.maxAlpha == 0);
+    for (double time : {1., 2., 10., 3.}) {
+        const char* decision = "";
+        CHECK(engine.InterpolateRGBA32F(stream,W,H,2,false,.5f,false,d0,d1,dout,&err,
+                                        false,.5f,0,0,0,time,1,&decision));
+        CHECK(std::string(decision) == (time > 2 ? "inference-after-reset" : "inference"));
+        CHECK(cudaMemcpy(hout.data(),dout,bytesPerFrame,cudaMemcpyDeviceToHost) == cudaSuccess);
+        CHECK(hout[center] > .2f && hout[center] < .8f);
+    }
+    engine.Release();
     cudaStreamDestroy(other);
     cudaStreamDestroy(stream);
     cudaFree(d0);
@@ -364,8 +409,55 @@ void CheckCutSequence() {
 }
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 2 && std::string(argv[1]) == "--cut-stdin") {
         CheckCutSequence();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--phase-stdin") {
+        PulldownPhase tracker;
+        int t, count = 0, requests = 0, fixed = 0, learnedAt = 0;
+        unsigned picture;
+        while (std::scanf("%d %u", &t, &picture) == 2) {
+            ++count;
+            int phase = tracker.observe(t, picture);
+            if (phase >= 0 && !learnedAt) learnedAt = count;
+            if (!MapPulldown(t,64608,phase < 0 ? 0 : phase).passthrough) ++requests;
+            if (!MapPulldown(t,64608,1).passthrough) ++fixed;
+        }
+        std::printf("records=%d phase=%d learnedAt=%d interpolationRequests=%d fixedPhase1=%d\n",
+                    count, tracker.origin(), learnedAt, requests, fixed);
+        return count && learnedAt ? 0 : 1;
+    }
+    // Three-frame hold followed by two-frame hold from a trimmed Resolve trace.
+    PulldownPhase observed;
+    unsigned pictures[] = {3626294780u,3626294780u,3626294780u,
+                           3996526173u,3996526173u,486261807u,486261807u};
+    for (int i=0; i<7; ++i) observed.observe(24126+i,pictures[i]);
+    CHECK(observed.origin() == 1);
+    for (int origin=0; origin<5; ++origin) {
+        for (int direction : {-1,1}) {
+            PulldownPhase tracker;
+            for (int n=0; n<15; ++n) {
+                int t = 100 + origin + (direction > 0 ? n : 14-n);
+                int source = (t-origin)*2/5;
+                tracker.observe(t,source);
+                auto m = MapPulldown(t,200,origin);
+                CHECK(Near(source + m.alpha, (t-origin)*.4));
+                CHECK(m.passthrough == ((t-origin)%5 == 0));
+                CHECK(m.fetchT0 == t && m.fetchT1 == t+1);
+            }
+            CHECK(tracker.origin() == origin);
+        }
+    }
+    PulldownPhase hold;
+    for (int i=0; i<30; ++i) CHECK(hold.observe(i,42) == -1);
+    CHECK(MapPulldown(12,12,1).passthrough);
+    CHECK(ValidStride(10,2,-160) && !ValidStride(10,2,156));
+    if (argc == 2 && std::string(argv[1]) == "--trace-test") {
+        RenderTrace trace;
+        trace.enabled = true;
+        trace << "t=" << 42 << " result=test";
         return 0;
     }
     TestFrameMapping();

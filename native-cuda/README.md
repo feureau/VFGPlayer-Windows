@@ -1,5 +1,7 @@
 # VFG Native CUDA for Windows
 
+[Documentation hub](../docs/README.md) · [Native build checklist](../docs/native-cuda.md) · [Tests](../docs/testing.md)
+
 Double-click **VFGNative.exe** to pick a local movie, drag a file onto the executable, or use PowerShell from this directory.
 
 ```powershell

@@ -1,5 +1,7 @@
 # VFGPlayer-Windows
 
+[Documentation hub](docs/README.md) · [Windows player](docs/player.md) · [Native CUDA](docs/native-cuda.md) · [Resolve plugin](docs/resolve.md) · [Tests](docs/testing.md)
+
 Double-click movie playback on Windows 11 x64 using [mpv](https://mpv.io/), [VapourSynth](https://www.vapoursynth.com/), and [NVIDIA Maxine Video Frame Generation (`nvidia-vfx`)](https://docs.nvidia.com/maxine/vfx-python/latest/api.html).
 
 Double-clicking or dragging a compatible local `.mkv` or `.mp4` onto `VFGPlayer.exe` opens `mpv` with audio, subtitles, seeking, and Maxine frame interpolation to `60` or `120` fps. Incompatible files fall back to standard `mpv` playback with an OSD reason. Original video files are never modified.
@@ -30,6 +32,8 @@ File Explorer (.mkv / .mp4)
 
 | Path | Description |
 | --- | --- |
+| [docs/](docs/README.md) | Installation, usage, diagnostics, architecture and testing for all three components |
+| [native-cuda/](native-cuda/) | Private mpv build with NVDEC, CUDA frame generation and Vulkan output |
 | [VFGPlayer/Launcher.cs](VFGPlayer/Launcher.cs) | WinForms launcher compiled to `VFGPlayer.exe` with .NET Framework `csc.exe` |
 | [VFGPlayer/player.py](VFGPlayer/player.py) | Preferences UI (Tkinter), PyAV eligibility probe, `mpv` command builder, and `HKCU` registry setup |
 | [VFGPlayer/movie.vpy](VFGPlayer/movie.vpy) | VapourSynth graph, persistent CUDA `Engine` singleton, FP16 GPU `YUV↔RGB`, and `nvvfx.VideoFrameGeneration` |

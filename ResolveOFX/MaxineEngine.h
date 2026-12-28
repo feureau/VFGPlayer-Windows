@@ -34,6 +34,18 @@ struct NvCVImageRaw {
 
 static_assert(sizeof(NvCVImageRaw) == 64, "NvCVImageRaw size mismatch");
 
+inline bool ValidStride(int width, int height, int stride) {
+    return width > 0 && height > 0 && width <= INT32_MAX / 16 &&
+        (!stride || (stride % 4 == 0 && (stride >= width * 16 || stride <= -width * 16)));
+}
+
+// Populated only for diagnostic renders. No pixels leave the GPU.
+struct ComparisonTrace {
+    unsigned current = 0, neighbor = 0;
+    float maxRGB = 0, maxAlpha = 0;
+    const char* status = "unavailable";
+};
+
 class MaxineEngine {
 public:
     static MaxineEngine& Instance();
@@ -45,7 +57,7 @@ public:
         const float* d_a,
         int aRowBytes,
         const float* d_b,
-        int bRowBytes);
+        int bRowBytes, ComparisonTrace* trace = nullptr);
 
     bool InterpolateRGBA32F(
         void* cudaStream,
@@ -60,11 +72,11 @@ public:
         float* d_out,
         std::string* errOut,
         bool currentIsRight = false,
-        float cutSensitivity = 0.5f,
+        float cutSensitivity = static_cast<float>(kDefaultCutSensitivity),
         int in0RowBytes = 0,
         int in1RowBytes = 0,
         int outRowBytes = 0,
-        double timelineTime = -1e9);
+        double timelineTime = -1e9, uint64_t owner = 0, const char** decision = nullptr);
 
     void Release();
 
@@ -73,6 +85,9 @@ private:
         int width = 0;
         int height = 0;
         int quality = -1;
+        uint64_t owner = 0;
+        double lastTime = -1e9;
+        bool resetPending = false;
         uint64_t lastUsedTick = 0;
 
         void* effect = nullptr;
@@ -91,11 +106,13 @@ private:
     MaxineEngine(const MaxineEngine&) = delete;
     MaxineEngine& operator=(const MaxineEngine&) = delete;
 
+    bool LoadLibraries(std::string* errOut);
     bool EnsureLoaded(std::string* errOut);
     Slot* GetOrCreateSlot(int width, int height, int quality, std::string* errOut);
     void DestroySlot(Slot& slot);
 
-    std::mutex mu_;
+    std::mutex mu_, probeMutex_;
+    unsigned* d_changed_ = nullptr;
     bool libsLoaded_ = false;
     uint64_t useTick_ = 0;
     std::vector<std::unique_ptr<Slot>> slots_;

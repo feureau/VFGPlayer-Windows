@@ -108,10 +108,51 @@ inline FrameMapResult AnchorTimelinePair(FrameMapResult map, double outTime,
     return map;
 }
 
-// Compute interpolation alpha from an observed repeat-run length (handles
-// trimmed 3:2 pulldown, 120 fps, and animation-on-2s cleanly).
-inline float ComputeRunAlpha(int offset, int runLen) {
-    if (offset <= 0 || runLen <= 1) return 0.0f;
-    if (offset >= runLen) return 1.0f;
-    return static_cast<float>(offset) / static_cast<float>(runLen);
+// Resolve supplies adjacent source pictures to temporal probes. Learn the
+// 3:2 phase only from pictures delivered as CURRENT on different renders.
+class PulldownPhase {
+    int last = 0, mask = 31, locked = -1, transitions = 0;
+    unsigned previous = 0;
+    bool haveLast = false;
+public:
+    static int cycle(int tick, int origin) { return ((tick % 5) - origin + 10) % 5; }
+    int origin() const { return locked; }
+
+    int observe(int tick, unsigned picture) {
+        if (locked >= 0) return locked;
+        if (haveLast && std::abs(double(tick) - last) == 1) {
+            const int later = std::max(tick, last);
+            int compatible = 0;
+            for (int phase = 0; phase < 5; ++phase) {
+                const int step = cycle(later, phase);
+                if ((step == 0 || step == 3) == (picture != previous))
+                    compatible |= 1 << phase;
+            }
+            if (picture != previous) ++transitions;
+            mask &= compatible;
+            if (!mask) {
+                mask = compatible;
+                transitions = picture != previous ? 1 : 0;
+            }
+            for (int phase = 0; phase < 5; ++phase)
+                if (transitions >= 2 && mask == (1 << phase)) locked = phase;
+        } else if (!haveLast || tick != last) {
+            mask = 31;
+            transitions = 0;
+        }
+        previous = picture;
+        last = tick;
+        haveLast = true;
+        return locked;
+    }
+};
+
+inline FrameMapResult MapPulldown(double time, double maximum, int phase) {
+    FrameMapResult map;
+    map.passthroughTime = map.fetchT0 = time;
+    map.fetchT1 = time + 1;
+    const int step = PulldownPhase::cycle(static_cast<int>(std::llround(time)), phase);
+    map.alpha = ((step * 2) % 5) / 5.f;
+    map.passthrough = step == 0 || map.fetchT1 > maximum;
+    return map;
 }

@@ -14,6 +14,8 @@
 extern void LaunchCopyRGBA32F(void* stream, int width, int height, const float* src, int srcRowBytes, float* dst, int dstRowBytes);
 extern void LaunchPackRGBA32FToRGB10A2(void* stream, int width, int height, const float* srcRGBA, int srcRowBytes, uint32_t* dstRGB10A2, float rangeLo, float rangeHi);
 extern void LaunchUnpackRGB10A2ToRGBA32F(void* stream, int width, int height, const uint32_t* srcRGB10A2, const float* src0RGBA, int src0RowBytes, const float* src1RGBA, int src1RowBytes, float alpha, float rangeLo, float rangeHi, float* dstRGBA, int dstRowBytes);
+extern void LaunchTracePair(void*, int, int, const float*, int, const float*, int, unsigned*);
+extern void LaunchCompare(void*, int, int, const float*, int, const float*, int, unsigned*);
 extern void LaunchDetectCut(void* stream, int w, int h, const float* a, int aRowBytes, const float* b, int bRowBytes, float sensitivity, FrameProbeResult* d_out);
 
 namespace {
@@ -137,7 +139,8 @@ void MaxineEngine::DestroySlot(Slot& slot) {
 }
 
 void MaxineEngine::Release() {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::scoped_lock lock(mu_, probeMutex_);
+    if (d_changed_) { cudaFree(d_changed_); d_changed_ = nullptr; }
     for (auto& slot : slots_) {
         DestroySlot(*slot);
     }
@@ -147,7 +150,7 @@ void MaxineEngine::Release() {
     if (d_probe_) { cudaFree(d_probe_); d_probe_ = nullptr; }
 }
 
-bool MaxineEngine::EnsureLoaded(std::string* errOut) {
+bool MaxineEngine::LoadLibraries(std::string* errOut) {
     if (libsLoaded_) return true;
 
     std::wstring dir = FindMaxineLibsDir();
@@ -187,16 +190,16 @@ bool MaxineEngine::EnsureLoaded(std::string* errOut) {
         return false;
     }
 
-    if (!d_probe_) {
-        if (cudaMalloc(&d_probe_, sizeof(FrameProbeResult)) != cudaSuccess ||
-            cudaStreamCreateWithFlags(&probeStream_, cudaStreamNonBlocking) != cudaSuccess ||
-            cudaEventCreateWithFlags(&probeReady_, cudaEventDisableTiming) != cudaSuccess) {
-            if (errOut) *errOut = "Failed to initialize CUDA probe resources.";
-            return false;
-        }
-    }
-
     libsLoaded_ = true;
+    return true;
+}
+
+bool MaxineEngine::EnsureLoaded(std::string* errOut) {
+    if (!LoadLibraries(errOut)) return false;
+    if (!d_probe_ && cudaMalloc(&d_probe_, sizeof(FrameProbeResult)) != cudaSuccess) {
+        if (errOut) *errOut = "Failed to initialize CUDA probe resources.";
+        return false;
+    }
     return true;
 }
 
@@ -296,30 +299,47 @@ bool MaxineEngine::FramesIdenticalCUDA(
     const float* d_a,
     int aRowBytes,
     const float* d_b,
-    int bRowBytes)
+    int bRowBytes, ComparisonTrace* trace)
 {
-    if (!d_a || !d_b || width <= 0 || height <= 0) return false;
-    if (d_a == d_b) return true;
-    if (aRowBytes <= 0) aRowBytes = width * 16;
-    if (bRowBytes <= 0) bRowBytes = width * 16;
+    if (trace) trace->status = "invalid-buffer";
+    if (!d_a || !d_b || !ValidStride(width,height,aRowBytes) || !ValidStride(width,height,bRowBytes)) return false;
+    const bool sameBuffer = d_a == d_b && aRowBytes == bRowBytes;
+    if (sameBuffer && !trace) {
+        return true;
+    }
+    if (trace) trace->status = "cuda-probe-error";
+    if (aRowBytes == 0) aRowBytes = width * 16;
+    if (bRowBytes == 0) bRowBytes = width * 16;
 
-    std::lock_guard<std::mutex> lock(mu_);
-    std::string err;
-    if (!EnsureLoaded(&err) || !d_probe_ || !probeStream_ || !probeReady_) return false;
+    std::lock_guard<std::mutex> lock(probeMutex_);
+    if ((!d_changed_ && cudaMalloc(&d_changed_, 5 * sizeof(unsigned)) != cudaSuccess) ||
+        (!probeStream_ && cudaStreamCreateWithFlags(&probeStream_, cudaStreamNonBlocking) != cudaSuccess) ||
+        (!probeReady_ && cudaEventCreateWithFlags(&probeReady_, cudaEventDisableTiming) != cudaSuccess))
+        return false;
 
     if (cudaEventRecord(probeReady_, static_cast<cudaStream_t>(cudaStream)) != cudaSuccess ||
         cudaStreamWaitEvent(probeStream_, probeReady_, 0) != cudaSuccess) {
         return false;
     }
 
-    LaunchDetectCut(probeStream_, width, height, d_a, aRowBytes, d_b, bRowBytes, 0.5f, d_probe_);
-    FrameProbeResult res{};
+    const size_t bytes = (trace ? 5 : 1) * sizeof(unsigned);
+    if (cudaMemsetAsync(d_changed_, 0, bytes, probeStream_) != cudaSuccess) return false;
+    if (!sameBuffer) LaunchCompare(probeStream_, width, height, d_a, aRowBytes, d_b, bRowBytes, d_changed_);
+    if (trace) LaunchTracePair(probeStream_, width, height, d_a, aRowBytes, d_b, bRowBytes, d_changed_);
+    unsigned res[5]{};
     if (cudaGetLastError() != cudaSuccess ||
-        cudaMemcpyAsync(&res, d_probe_, sizeof(res), cudaMemcpyDeviceToHost, probeStream_) != cudaSuccess ||
+        cudaMemcpyAsync(res, d_changed_, bytes, cudaMemcpyDeviceToHost, probeStream_) != cudaSuccess ||
         cudaStreamSynchronize(probeStream_) != cudaSuccess) {
         return false;
     }
-    return (res.flags & 2u) != 0;
+    if (trace) {
+        trace->status = res[0] ? "different" : "equal";
+        trace->current = res[1];
+        trace->neighbor = res[2];
+        std::memcpy(&trace->maxRGB, res + 3, sizeof(float));
+        std::memcpy(&trace->maxAlpha, res + 4, sizeof(float));
+    }
+    return res[0] == 0;
 }
 
 bool MaxineEngine::InterpolateRGBA32F(
@@ -339,11 +359,16 @@ bool MaxineEngine::InterpolateRGBA32F(
     int in0RowBytes,
     int in1RowBytes,
     int outRowBytes,
-    double timelineTime)
+    double timelineTime, uint64_t owner, const char** decision)
 {
-    if (in0RowBytes <= 0) in0RowBytes = width * 16;
-    if (in1RowBytes <= 0) in1RowBytes = width * 16;
-    if (outRowBytes <= 0) outRowBytes = width * 16;
+    if (!d_in0 || !d_in1 || !d_out || !ValidStride(width,height,in0RowBytes) ||
+        !ValidStride(width,height,in1RowBytes) || !ValidStride(width,height,outRowBytes)) {
+        if (errOut) *errOut = "Invalid RGBA buffer or pitch.";
+        return false;
+    }
+    if (in0RowBytes == 0) in0RowBytes = width * 16;
+    if (in1RowBytes == 0) in1RowBytes = width * 16;
+    if (outRowBytes == 0) outRowBytes = width * 16;
 
     std::lock_guard<std::mutex> lock(mu_);
     if (!EnsureLoaded(errOut)) return false;
@@ -361,7 +386,11 @@ bool MaxineEngine::InterpolateRGBA32F(
         return false;
     }
 
+    const bool reset = slot->resetPending || (slot->lastTime != -1e9 &&
+        (slot->owner != owner || std::abs(timelineTime - slot->lastTime - 1.) > 1e-6));
+    slot->resetPending = true; // holds, cuts and failed runs invalidate history
     if (shotChange) {
+        if (decision) *decision = "force-cut";
         LaunchCopyRGBA32F(
             stream, width, height,
             currentIsRight ? d_in1 : d_in0,
@@ -381,6 +410,7 @@ bool MaxineEngine::InterpolateRGBA32F(
     const bool isCut = autoShotChange && ((probe.flags & 1u) != 0);
     const bool isIdentical = (probe.flags & 2u) != 0;
     if (isCut || isIdentical) {
+        if (decision) *decision = isCut ? "scene-cut" : "identical";
         LaunchCopyRGBA32F(
             stream, width, height,
             currentIsRight ? d_in1 : d_in0,
@@ -392,14 +422,22 @@ bool MaxineEngine::InterpolateRGBA32F(
     float rangeLo = 0.0f;
     float rangeHi = 1.0f;
     if (probe.minVal < 0.0f || probe.maxVal > 1.0f) {
-        rangeLo = std::clamp(probe.minVal < 0.0f ? probe.minVal * 1.05f : 0.0f, -2.0f, 0.0f);
-        rangeHi = std::clamp(probe.maxVal > 1.0f ? probe.maxVal * 1.05f : 1.0f, 1.0f, 16.0f);
+        rangeLo = probe.minVal;
+        rangeHi = probe.maxVal;
     }
 
     LaunchPackRGBA32FToRGB10A2(stream, width, height, d_in0, in0RowBytes, slot->d_src0, rangeLo, rangeHi);
     LaunchPackRGBA32FToRGB10A2(stream, width, height, d_in1, in1RowBytes, slot->d_src1, rangeLo, rangeHi);
 
     const int rcMult = fnNvVFX_SetU32_(slot->effect, "FrameMultiplier", 0);
+    // Maxine holds an endpoint on a ShotChange run. Discard that output
+    // and render the requested timestep normally on the same ordered stream.
+    if (reset && (fnNvVFX_SetU32_(slot->effect, "ShotChange", 1u) ||
+                  fnNvVFX_Run_(slot->effect, 0))) {
+        cudaStreamSynchronize(stream);
+        if (errOut) *errOut = "Maxine shot reset failed.";
+        return false;
+    }
     const int rcShot = fnNvVFX_SetU32_(slot->effect, "ShotChange", 0u);
     const int rcT = fnNvVFX_SetF32_(slot->effect, "Timestep", timestep);
     const int rcRun = fnNvVFX_Run_(slot->effect, 0);
@@ -418,5 +456,10 @@ bool MaxineEngine::InterpolateRGBA32F(
         stream, width, height, slot->d_dst,
         d_in0, in0RowBytes, d_in1, in1RowBytes,
         timestep, rangeLo, rangeHi, d_out, outRowBytes);
-    return check(cudaStreamSynchronize(stream)) && check(cudaGetLastError());
+    if (!check(cudaStreamSynchronize(stream)) || !check(cudaGetLastError())) return false;
+    if (decision) *decision = reset ? "inference-after-reset" : "inference";
+    slot->lastTime = timelineTime;
+    slot->owner = owner;
+    slot->resetPending = false;
+    return true;
 }
