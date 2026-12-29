@@ -4,6 +4,8 @@
 
 Native C++17 + CUDA OpenFX (`OFX`) plugin wrapping NVIDIA Maxine `VideoFrameGeneration` (`RGB10A2` directly on GPU, no Python at render time or full-frame CPU transfers).
 
+[Build and release history](BUILD_HISTORY.md) · [Changelog](CHANGELOG.md) · [Known issues](KNOWN_ISSUES.md)
+
 ## Features
 
 - **Target Frame Rate** (`Follow Timeline` by default):
