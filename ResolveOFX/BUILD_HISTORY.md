@@ -1,20 +1,26 @@
 # OFX build history
 
-[Changes](CHANGELOG.md) · [Issues](KNOWN_ISSUES.md) · [Recovered hashes and evidence](historical-builds.json)
+[Changes](CHANGELOG.md) Â· [Issues](KNOWN_ISSUES.md) Â· [Recovered hashes and evidence](historical-builds.json)
 
 ## Recovered releases
 
 | Version | Source | Local evidence |
 |---|---|---|
 | 1.0 | 1373266 | Original plugin source |
-| 1.1–1.2 | Unknown | Development notes only |
+| 1.1â€“1.2 | Unknown | Development notes only |
 | 1.3 | 243b6c1 followed by 99fd3f8 | The tag selects the later revision declaring 1.3 |
-| 1.4–1.5 | Unknown | No verified source or build records |
+| 1.4â€“1.5 | Unknown | No verified source or build records |
 | 1.6 | 5cea02c | Last committed revision before the recovery |
-| 1.7–1.11 | Unknown | Binary backups with verified copy hashes. No source tags |
+| 1.7â€“1.11 | Unknown | Binary backups with verified copy hashes. No source tags |
 | 1.12 | 866d94b | Installed-era binary and 279 version-marked trace entries. The release rebuild includes logging infrastructure |
 
 The backfill date is the archive date. Original build times and toolchains are unknown. The initial console transcript ends after the frame-mapping test. It and legacy unversioned traces are under logs/unattributed. No missing output has been reconstructed. Individual local archives use logs/vVERSION/backfill. The raw archives are ignored by Git. Back them up separately.
+
+## Verified release rebuild
+
+On 2026-12-29 UTC, ofx-v1.12 at 3b7f625 passed the mapping, shuffled cut hold and Maxine GPU tests. The release folder is logs/v1.12/20261229T165501.883371Z. SHA-256 for the archived rebuild is 3d4705a2e7516600f6c191e685fdd1e399d9be28e8262673dc72a6adb340901d. MSVC 19.44.35229, CUDA 13.4.59 and 18 runtime DLL hashes were recorded. The initial manifest reported unknown for the Python distribution. Follow-up inspection found nvidia-vfx 0.2.1.0 and NVVideoEffects.dll file version 1.3.1.0.
+
+The installed binary matched the backfill hash at verification time. The rebuilt DLL was not installed. The 279 version-matched records predate the rebuild and include 163 ordinary inferences, 46 inferences after reset and 70 passthroughs. They do not establish visual correctness of the rebuilt DLL. The release preflight rejected a dirty checkout as expected.
 
 ## Build and release
 

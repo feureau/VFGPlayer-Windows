@@ -94,7 +94,7 @@ def main():
         if args.release and (source["changes"] or git("tag", "--list", tag)):
             raise RuntimeError("Release requires a clean checkout and an unused tag " + tag)
         try:
-            data["nvvfx"] = importlib.metadata.version("nvvfx")
+            data["nvvfx"] = importlib.metadata.version("nvidia-vfx")
         except importlib.metadata.PackageNotFoundError:
             data["nvvfx"] = "unknown"
         data["inputs"] = {p.name: sha(p) for p in ROOT.iterdir() if p.suffix in (".cpp",".cu",".h",".cmd",".py")}
