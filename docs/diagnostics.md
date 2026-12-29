@@ -64,6 +64,8 @@ The five-frame example below uses letters for sampled images.
 | 24129 | B | C | D | C → D at 20% |
 | 24130 | B | C | D | C → D at 60% |
 
+Version 1.11 uses a deterministic source clock. Compare clockAlpha at the same OFX time after a seek. The outgoing field marks the final pair before a cut. For fractional ratios check the source rate and Cadence Offset.
+
 Version 1.6 learns from the **current picture across consecutive renders**. It uses the clip range start provisionally and locks when at least two picture transitions leave one possible phase. Automatic detection can be ambiguous during long holds, noise, seeks or out-of-order rendering. For reproducible exports, take the OFX start time of a three-picture run modulo five. Here `24126 % 5 = 1`. Enter **1** in 3:2 Phase for this example. Other trims can need different values.
 
 A replay of 45 captured samples learned phase 1 on sample five and scheduled 36 interpolations. These are scheduling decisions. The replay does not measure GPU throughput or verify rendered image quality. Recheck the installed version on the timeline before relying on it for delivery.

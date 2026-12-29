@@ -45,14 +45,14 @@ $env:MAXINE_VFG_LIBS = (Resolve-Path '.\build\MaxineVFG.ofx.bundle\Contents\Win6
 .\build\test_maxine_ofx.exe
 ```
 
-Check for exit code zero. Coverage includes forward and reverse phase learning, cut handling, HDR extrema, alpha changes, signed row pitches, clipped copies, stream changes, resets and resource recreation. Standalone tests bypass Resolve host callbacks.
+Check for exit code zero. Coverage includes forward, reverse and shuffled clock mapping, cut handling, HDR extrema, alpha changes, signed row pitches, clipped copies, stream changes, resets and resource recreation. Standalone tests bypass Resolve host callbacks.
 
 ### Optional test inputs
 
 | Switch | Input and expected behavior |
 | --- | --- |
 | `--trace-test` | Writes a synthetic diagnostic record. Isolate the process's LocalAppData if a real trace must stay clean |
-| `--phase-stdin` | Integer OFX time and unsigned picture fingerprint pairs in render order. Reports phase, lock position and scheduled requests. The phase-1 comparison and end bound are fixture-specific |
+| `--phase-stdin` | Integer OFX time and unsigned picture fingerprint pairs in render order. Suggests a fixed phase if adjacent changes uniquely identify one. This offline helper does not control rendering |
 | `--cut-stdin` | Four contiguous 640 × 360 RGBA float32 frames in 0–1. Use distinct A0, A1, B0, B1 pictures with one cut between A1 and B0. Checks shuffled requests, two streams and both cut orientations |
 
 This synthetic sequence should learn phase 1.

@@ -39,7 +39,8 @@ To remove the effect, close Resolve and move only the MaxineVFG bundle out of th
 | Auto Scene Cut Detection | On | Holds the appropriate picture when a hard cut is detected |
 | Scene Cut Sensitivity | **0.550** | 0–1 in 0.05 increments. Raise it for missed cuts, lower it if motion triggers false cuts |
 | Force Scene Cut | Off | Keyframe a hold across a specific transition. Turn it back off after the transition |
-| 3:2 Phase | −1 | Automatic learning for a 2.5 ratio. Values 0–4 fix the phase |
+| 3:2 Phase | −1 | Use the source clock. Values 0–4 fix a repeating 3:2 pattern |
+| Cadence Offset | 0 | Fraction of a source frame added to the source clock. Fixed phases ignore it |
 | Diagnostic Mode | Off | Writes render decisions to a [local log](diagnostics.md). Disable after testing |
 
 Resolve may also show its own controls such as Use Alpha. Saved project settings can differ from the defaults above.

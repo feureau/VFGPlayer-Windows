@@ -108,51 +108,24 @@ inline FrameMapResult AnchorTimelinePair(FrameMapResult map, double outTime,
     return map;
 }
 
-// Resolve supplies adjacent source pictures to temporal probes. Learn the
-// 3:2 phase only from pictures delivered as CURRENT on different renders.
-class PulldownPhase {
-    int last = 0, mask = 31, locked = -1, transitions = 0;
-    unsigned previous = 0;
-    bool haveLast = false;
-public:
-    static int cycle(int tick, int origin) { return ((tick % 5) - origin + 10) % 5; }
-    int origin() const { return locked; }
+// One clock per clip. No playback history or per-render phase guesses.
+inline FrameMapResult MapClock(double time, double maximum, double period,
+                               double offset, int fixedPhase = -1) {
+    FrameMapResult m;
+    m.fetchT0 = m.passthroughTime = time;
+    m.fetchT1 = time + 1;
+    if (!(period > 1)) return m;
+    const double pos = fixedPhase >= 0 ? (time - fixedPhase) / 2.5
+                                       : time / period + offset;
+    m.alpha = float(std::max(0., pos - std::floor(pos + 1e-8)));
+    m.passthrough = m.alpha <= 1e-7f || m.fetchT1 > maximum;
+    return m;
+}
 
-    int observe(int tick, unsigned picture) {
-        if (locked >= 0) return locked;
-        if (haveLast && std::abs(double(tick) - last) == 1) {
-            const int later = std::max(tick, last);
-            int compatible = 0;
-            for (int phase = 0; phase < 5; ++phase) {
-                const int step = cycle(later, phase);
-                if ((step == 0 || step == 3) == (picture != previous))
-                    compatible |= 1 << phase;
-            }
-            if (picture != previous) ++transitions;
-            mask &= compatible;
-            if (!mask) {
-                mask = compatible;
-                transitions = picture != previous ? 1 : 0;
-            }
-            for (int phase = 0; phase < 5; ++phase)
-                if (transitions >= 2 && mask == (1 << phase)) locked = phase;
-        } else if (!haveLast || tick != last) {
-            mask = 31;
-            transitions = 0;
-        }
-        previous = picture;
-        last = tick;
-        haveLast = true;
-        return locked;
-    }
-};
-
-inline FrameMapResult MapPulldown(double time, double maximum, int phase) {
-    FrameMapResult map;
-    map.passthroughTime = map.fetchT0 = time;
-    map.fetchT1 = time + 1;
-    const int step = PulldownPhase::cycle(static_cast<int>(std::llround(time)), phase);
-    map.alpha = ((step * 2) % 5) / 5.f;
-    map.passthrough = step == 0 || map.fetchT1 > maximum;
-    return map;
+// Extend the last same-shot pair over both source exposures. End exactly
+// on the outgoing picture at the final timeline tick before the cut.
+inline float OutgoingAlpha(float alpha, double period, bool lastPicture) {
+    const double pos = (lastPicture ? 1. : 0.) + alpha;
+    const double remaining = std::max(0., std::ceil((2.-pos)*period - 1e-6) - 1.);
+    return float(pos / (pos + remaining/period));
 }

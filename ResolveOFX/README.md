@@ -25,7 +25,7 @@ Native C++17 + CUDA OpenFX (`OFX`) plugin wrapping NVIDIA Maxine `VideoFrameGene
 
 > **Tip for 24 → 60/120 fps timelines:** In Resolve, set the clip's **Retime Process** to **Nearest** so Resolve does not double-interpolate before passing source frames to Maxine VFG.
 
-## Diagnostic Mode (1.6)
+## Diagnostic Mode (1.12)
 
 In Inspector → Effects → Open FX → Maxine VFG, turn on **Diagnostic Mode**, play or step through the affected region, then turn it off. The switch defaults to off. Only frames Resolve asks the plugin to render produce records. Cached playback can skip the plugin entirely.
 
@@ -33,20 +33,24 @@ Open `%LOCALAPPDATA%\MaxineVFG-trace.log`. Each line describes one render. The l
 
 - `t` is the OFX time. `mode` is 0 for Follow Timeline, 1 for Slow Motion and 2 for Custom Cadence.
 - `probe` shows the requested time and comparison status. On CUDA the two numbers separated by `/` are sampled fingerprints of the current and requested images. `rgb` and `alpha` within a probe are peak absolute differences on a 64 × 36 grid. The full-image comparison decides equality. Matching fingerprints alone do not prove equality.
-- For 3:2 conversion, `sample` identifies the current picture while learning. `phase=-1` means learning, and `step` gives the position in the five-frame cycle. `map` gives the requested pair. When rates match, `offset` and `next` describe repeated drawings.
+- In Follow Timeline, phase -1 uses the source clock. The clockAlpha value is the initial fraction. The outgoing field marks pre-cut retiming. At matching rates offset and next describe repeated drawings.
 - The final `alpha` is the interpolation fraction. `pass=1` requests a copy. CUDA `result` distinguishes inference, cuts, identical pictures, window copies and errors. `cuda=0` indicates CPU processing.
 
-## Frame rate and scene cuts (1.6)
+In 1.12 Follow Timeline upsampling logs request order, render flags, scale, host temporal access, advertised retimer support, mapped and unmapped rates and ranges. An advertised context alone does not prove usable retiming. The active effect remains a filter or general effect. The left, right and output fields fingerprint the actual render buffers. After rendering, prev, minusHalf, current, plusHalf, next and next2 probe source times relative to the OFX request. These are sampled hashes, not absolute media frame IDs or presentation timestamps. Compare adjacent records at the same scale. Missing, unsupported and outside probes are explicit. Extra requests and GPU synchronization can slow playback. Turn diagnostics off for normal playback and delivery.
+
+The existing --cut-stdin test also compares the custom guard with SDK automatic shot detection on isolated inference slots, reporting mean absolute RGBA errors against each endpoint. This comparison does not change the plugin's production detector.
+
+## Frame rate and scene cuts (1.11)
 
 Auto checks the unmapped source rate first and then the mapped clip rate. Some Resolve timelines expose only the timeline rate for both. At 47 fps or above, if neither property identifies a different source rate, the plugin uses **Manual / Auto Fallback FPS** when lower than the timeline rate. The default 24 fps is an assumption. For 23.976, 25, 30 or other footage set the original rate. For native high-rate media set the field to the timeline rate or bypass the effect. Manual always uses the value directly.
 
-Follow Timeline uses the current picture as an anchor. Resolve can return adjacent original source pictures for temporal requests, even when repeated pictures appear on the output timeline. At 24 → 60 or 23.976 → 59.94 fps, interpolation advances 0%, 40%, 80%, 20%, 60% across a 3:2 cycle. Other conversions use timestamp-based pairs. At matching rates the plugin checks for two-frame exposures and blends the second toward the next drawing. Identical source pairs hold.
+Follow Timeline upsampling uses the fractional part of OFX time times source FPS divided by timeline FPS plus **Cadence Offset**. The calculation is independent of previous requests. With **3:2 Phase** set to -1, set the source rate precisely and leave the offset at zero for aligned clips. For a trimmed clip, choose a fraction from 0 to 1 so the integer part advances when Resolve changes pictures. Fixed phases 0 to 4 instead repeat a five-tick cycle and ignore the offset. Fixed phases cannot track fractional drift. At matching rates the second exposure of a two-frame drawing is interpolated as before.
 
-**3:2 Phase** defaults to −1 (automatic). During sequential playback the plugin compares current-picture samples across renders until it observes enough changes to identify the rhythm, then locks it for that instance. Before lock it uses the clip range start. Still images, repeated drawings, noise, or nonsequential renders can delay or confuse detection. For consistent timing from the very first frame, set a fixed value from 0 to 4 before rendering. Use the OFX time of the first frame of a three-frame hold modulo 5. For example, a run starting at 24126 gives 1. Use the actual media rate, even for animation drawn on twos.
+With Auto Scene Cut Detection enabled, the plugin looks up to two source pictures forward. At a hard cut it distributes the last same-shot interpolation across the final two exposures, fetching the previous picture on the last exposure. The final outgoing tick preserves the original picture. Missing neighbors or another hard cut can still require a hold.
 
-Scene cuts use a 64 × 36 RGB grid. Flashes and subtle transitions can fool this heuristic. The GPU checks all RGBA pixels for identity separately. The full RGB range of both frames determines the shared 10-bit packing scale. Extreme highlights reduce precision elsewhere. Alpha is blended separately.
+Scene cuts use a 64 × 36 RGB grid with an 8-bin luma/chroma histogram and dark-scene energy floor. Flashes and subtle transitions can fool this heuristic. The GPU checks all RGBA pixels for identity separately. The full RGB range of both frames determines the shared 10-bit packing scale. Extreme highlights reduce precision elsewhere. Alpha is blended separately.
 
-The GPU reads back 20 bytes per 3:2 learning sample and a 12-byte result before interpolation. Cadence probes can overlap inference. Maxine inference still serializes access to shared slots. Cuts, timeline jumps and instance switches can require an extra reset run. Partial CUDA render windows and incompatible bounds use a clipped copy with transparent black outside the source.
+The GPU reads back a 12-byte result per cut probe. The extra lookahead increases temporal requests and grid comparisons. Maxine inference still serializes access to shared slots. Cuts, timeline jumps and instance switches can require an extra reset run. Partial CUDA render windows and incompatible bounds use a clipped copy with transparent black outside the source.
 
 Build.cmd tests out-of-order hard-cut holds, interpolation with detection disabled, and switching host streams. For a real-cut regression, build/test_maxine_ofx.exe --cut-stdin accepts four sequential 640 x 360 RGBA float32 frames, normalized to 0..1, with a single cut between the second and third pictures. It checks shuffled renders on two streams, including both endpoint orientations in Auto and Manual. These tests simulate frame requests. Verify the rendered timeline in Resolve after installation.
 

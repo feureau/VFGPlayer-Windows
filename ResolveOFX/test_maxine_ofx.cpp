@@ -226,6 +226,25 @@ void TestMaxineGpu() {
             else subtle.sample(a, b);
         }
         CHECK(!subtle.cut(0.2f) && subtle.cut(0.85f));
+
+        // Fast camera pan (high pixel delta, near-zero histogram delta) must NOT false-trigger a scene cut.
+        CutStats fastPan{};
+        for (int i = 0; i < CutStats::count; ++i) {
+            const int col = i % CutStats::cols;
+            const bool stripeA = ((col / 2) % 2) == 0;
+            const bool stripeB = (((col + 1) / 2) % 2) == 0;  // 50% of columns shift across high-contrast edges!
+            const float pa[4] = {stripeA ? 0.85f : 0.15f, stripeA ? 0.80f : 0.15f, stripeA ? 0.70f : 0.15f, 1.0f};
+            const float pb[4] = {stripeB ? 0.85f : 0.15f, stripeB ? 0.80f : 0.15f, stripeB ? 0.70f : 0.15f, 1.0f};
+            fastPan.sample(pa, pb);
+        }
+        CHECK(fastPan.histogramDiff() < 0.05f && !fastPan.cut());
+
+        // Dark-scene motion (e.g. 0.05 -> 0.11) must NOT trip relative-energy cut threshold.
+        CutStats darkMotion{};
+        const float da[4] = {0.05f, 0.05f, 0.06f, 1.0f};
+        const float db[4] = {0.11f, 0.11f, 0.12f, 1.0f};
+        for (int i = 0; i < CutStats::count; ++i) darkMotion.sample(da, db);
+        CHECK(!darkMotion.cut());
     }
 
     // HDR > 1.0 preservation check (0.0 -> 4.0 must not clamp to 1.0).
@@ -320,6 +339,21 @@ void TestMaxineGpu() {
         CHECK(cudaMemcpy(hout.data(),dout,bytesPerFrame,cudaMemcpyDeviceToHost) == cudaSuccess);
         CHECK(hout[center] > .2f && hout[center] < .8f);
     }
+
+    // Scheduled passthrough frame (e.g. step=0 at t=4) must NOT trigger inference-after-reset on step=1 (t=5).
+    {
+        const char* decision = "";
+        engine.NotePassthrough(W, H, 2, 4.0, 1);
+        CHECK(engine.InterpolateRGBA32F(stream,W,H,2,false,.4f,false,d0,d1,dout,&err,
+                                        false,.5f,0,0,0,5.0,1,&decision));
+        CHECK(std::string(decision) == "inference");
+
+        // Non-sequential jump onto a passthrough frame (t=20) MUST trigger inference-after-reset on t=21.
+        engine.NotePassthrough(W, H, 2, 20.0, 1);
+        CHECK(engine.InterpolateRGBA32F(stream,W,H,2,false,.4f,false,d0,d1,dout,&err,
+                                        false,.5f,0,0,0,21.0,1,&decision));
+        CHECK(std::string(decision) == "inference-after-reset");
+    }
     engine.Release();
     cudaStreamDestroy(other);
     cudaStreamDestroy(stream);
@@ -360,6 +394,8 @@ void CheckCutSequence() {
         CHECK(stats.cut() == (pair == 1));
         CHECK(cudaMemcpy(a,x.data(),bytes,cudaMemcpyHostToDevice)==cudaSuccess);
         CHECK(cudaMemcpy(b,y.data(),bytes,cudaMemcpyHostToDevice)==cudaSuccess);
+        CHECK(MaxineEngine::Instance().CutGridCUDA(streams[0],W,H,a,W*16,b,W*16,
+            float(kDefaultCutSensitivity)) == (pair==1));
         for (float phase : {0.8f, 0.2f, 0.6f, 0.4f}) {
             if (!MaxineEngine::Instance().InterpolateRGBA32F(
                 streams[n++%2],W,H,1,true,phase,false,a,b,dst,&err)) {
@@ -376,6 +412,25 @@ void CheckCutSequence() {
             CHECK((diff[1]<diff[0]) == (pair == 2));
         }
     }
+    // Render the extended outgoing pair across the five ticks leading
+    // into the cut. No incoming picture is used for synthesis.
+    CHECK(cudaMemcpy(a,frames[0].data(),bytes,cudaMemcpyHostToDevice)==cudaSuccess);
+    CHECK(cudaMemcpy(b,frames[1].data(),bytes,cudaMemcpyHostToDevice)==cudaSuccess);
+    std::vector<float> previous=frames[0];
+    for(int t=277930;t<277935;++t) {
+        double period=60./23.976;
+        float mix=OutgoingAlpha(MapClock(t,278000,period,.435).alpha,period,t>=277932);
+        if (mix>=1.f) out=frames[1];
+        else {
+            CHECK(MaxineEngine::Instance().InterpolateRGBA32F(streams[t%2],W,H,1,true,
+                mix,false,a,b,dst,&err,t>=277932));
+            CHECK(cudaMemcpy(out.data(),dst,bytes,cudaMemcpyDeviceToHost)==cudaSuccess);
+        }
+        CHECK(out!=previous);
+        previous=out;
+    }
+    CHECK(out==frames[1]);
+    std::puts("Five distinct outgoing ticks ending on the original final picture.");
     // The Resolve test edit cuts at record frame 103. The earlier test
     // checked only A->B pairs with A expected, missing the first B frames.
     for (bool manual : {false, true}) {
@@ -402,6 +457,29 @@ void CheckCutSequence() {
         }
     }
     std::puts("Auto and Manual 24: both sides of the cut preserved.");
+    // Same source pairs, independent effect slots. Compare each detector's
+    // output against both original pictures without assuming SDK behavior.
+    for (bool sdk : {false,true}) {
+        int tick=0;
+        for (int pair=0;pair<3;++pair) {
+            CHECK(cudaMemcpy(a,frames[pair].data(),bytes,cudaMemcpyHostToDevice)==cudaSuccess);
+            CHECK(cudaMemcpy(b,frames[pair+1].data(),bytes,cudaMemcpyHostToDevice)==cudaSuccess);
+            for (float alpha : {.25f,.75f}) {
+                CHECK(MaxineEngine::Instance().InterpolateRGBA32F(streams[0],W,H,1,!sdk,
+                    alpha,false,a,b,dst,&err,false,float(kDefaultCutSensitivity),
+                    W*16,W*16,W*16,tick++,23,nullptr,sdk));
+                CHECK(cudaMemcpy(out.data(),dst,bytes,cudaMemcpyDeviceToHost)==cudaSuccess);
+                double left=0,right=0;
+                for(int j=0;j<N;++j) {
+                    left+=std::abs(out[j]-frames[pair][j]);
+                    right+=std::abs(out[j]-frames[pair+1][j]);
+                }
+                CHECK(std::isfinite(left) && std::isfinite(right));
+                std::printf("detector=%s pair=%d alpha=%.2f left=%.6f right=%.6f\n",
+                    sdk?"sdk":"plugin",pair,alpha,left/N,right/N);
+            }
+        }
+    }
     MaxineEngine::Instance().Release();
     for (auto st : streams) cudaStreamDestroy(st);
     cudaFree(a); cudaFree(b); cudaFree(dst);
@@ -414,45 +492,58 @@ int main(int argc, char** argv) {
         CheckCutSequence();
         return 0;
     }
-    if (argc == 2 && std::string(argv[1]) == "--phase-stdin") {
-        PulldownPhase tracker;
-        int t, count = 0, requests = 0, fixed = 0, learnedAt = 0;
-        unsigned picture;
-        while (std::scanf("%d %u", &t, &picture) == 2) {
-            ++count;
-            int phase = tracker.observe(t, picture);
-            if (phase >= 0 && !learnedAt) learnedAt = count;
-            if (!MapPulldown(t,64608,phase < 0 ? 0 : phase).passthrough) ++requests;
-            if (!MapPulldown(t,64608,1).passthrough) ++fixed;
-        }
-        std::printf("records=%d phase=%d learnedAt=%d interpolationRequests=%d fixedPhase1=%d\n",
-                    count, tracker.origin(), learnedAt, requests, fixed);
-        return count && learnedAt ? 0 : 1;
-    }
-    // Three-frame hold followed by two-frame hold from a trimmed Resolve trace.
-    PulldownPhase observed;
-    unsigned pictures[] = {3626294780u,3626294780u,3626294780u,
-                           3996526173u,3996526173u,486261807u,486261807u};
-    for (int i=0; i<7; ++i) observed.observe(24126+i,pictures[i]);
-    CHECK(observed.origin() == 1);
-    for (int origin=0; origin<5; ++origin) {
-        for (int direction : {-1,1}) {
-            PulldownPhase tracker;
-            for (int n=0; n<15; ++n) {
-                int t = 100 + origin + (direction > 0 ? n : 14-n);
-                int source = (t-origin)*2/5;
-                tracker.observe(t,source);
-                auto m = MapPulldown(t,200,origin);
-                CHECK(Near(source + m.alpha, (t-origin)*.4));
-                CHECK(m.passthrough == ((t-origin)%5 == 0));
-                CHECK(m.fetchT0 == t && m.fetchT1 == t+1);
+    // Offline suggestion only. Live renders never update the phase.
+    if (argc==2 && std::string(argv[1])=="--phase-stdin") {
+        int t=0,prev=0,mask=31,changes=0;
+        unsigned picture=0,lastPic=0;
+        bool first=true;
+        while (std::scanf("%d %u",&t,&picture)==2) {
+            if (!first && std::abs(t-prev)==1 && lastPic!=picture) {
+                ++changes;
+                for(int k=0;k<5;++k) {
+                    int step=((std::max(t,prev)-k)%5+5)%5;
+                    if(step!=0 && step!=3) mask &= ~(1<<k);
+                }
             }
-            CHECK(tracker.origin() == origin);
+            first=false;
+            prev=t;
+            lastPic=picture;
+        }
+        for(int k=0;k<5;++k) if(changes>=2 && mask==(1<<k)) {
+            std::printf("Suggested fixed phase=%d\n",k);
+            return 0;
+        }
+        std::puts("No unique fixed phase.");
+        return 1;
+    }
+    // The trimmed 23.976 edit changes repeat length ten ticks in.
+    const double period=60./23.976;
+    for (int stride : {1, -1, 37}) {
+        for (int i=0;i<400;++i) {
+            int t=277579+(i*stride+400)%400;
+            auto m=MapClock(t,278000,period,.435);
+            CHECK(m.fetchT0==t && m.fetchT1==t+1);
+            CHECK(std::abs(m.alpha-std::fmod(t*.3996+.435,1.))<1e-6);
         }
     }
-    PulldownPhase hold;
-    for (int i=0; i<30; ++i) CHECK(hold.observe(i,42) == -1);
-    CHECK(MapPulldown(12,12,1).passthrough);
+    for (double p : {2.,2.4,2.5,5.}) {
+        for(int t=100;t<150;++t) {
+            auto m=MapClock(t,200,p,0.);
+            CHECK(std::abs(m.alpha-(t/p-std::floor(t/p)))<1e-6);
+        }
+    }
+    for(int phase=0;phase<5;++phase)
+        for(int i=0;i<10;++i)
+            CHECK(std::abs(MapClock(i+phase,200,period,.435,phase).alpha-((2*i)%5)*.2)<1e-6);
+    double last=-1;
+    for(int t=277930;t<=277934;++t) {
+        auto m=MapClock(t,278000,period,.435);
+        double a=OutgoingAlpha(m.alpha,period,t>=277932);
+        CHECK(a>last && a<=1.);
+        last=a;
+    }
+    CHECK(last==1.);
+    CHECK(MapClock(12,12,2.5,0.).passthrough);
     CHECK(ValidStride(10,2,-160) && !ValidStride(10,2,156));
     if (argc == 2 && std::string(argv[1]) == "--trace-test") {
         RenderTrace trace;

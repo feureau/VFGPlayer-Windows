@@ -195,6 +195,7 @@ __global__ void TracePair(int w, int h, const float* a, int ar, const float* b, 
         int x = CutStats::x(i,w), y = CutStats::y(i,h);
         auto p = RowPtr(a,ar,y) + 4*x;
         auto q = RowPtr(b,br,y) + 4*x;
+
         for (int c = 0; c < 4; ++c) {
             ha = (ha ^ __float_as_uint(p[c])) * 16777619u;
             hb = (hb ^ __float_as_uint(q[c])) * 16777619u;
@@ -223,6 +224,12 @@ void LaunchTracePair(void* stream, int w, int h, const float* a, int ar,
 void LaunchCompare(void* stream, int w, int h, const float* a, int ar,
                    const float* b, int br, unsigned* changed) {
     Compare<<<1024,256,0,static_cast<cudaStream_t>(stream)>>>(w,h,a,ar,b,br,changed);
+}
+
+void LaunchCutGrid(void* stream, int w, int h, const float* a, int ar,
+                   const float* b, int br, float sensitivity, FrameProbeResult* out) {
+    DetectCut<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        w,h,a,ar,b,br,sensitivity,out);
 }
 
 void LaunchDetectCut(

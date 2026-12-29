@@ -22,7 +22,7 @@
 #define kPluginDescription "GPU-accelerated frame rate up-conversion and smooth slow motion using NVIDIA Maxine Video Frame Generation."
 #define kPluginIdentifier "com.VFGPlayer.MaxineVFG"
 #define kPluginVersionMajor 1
-#define kPluginVersionMinor 6
+#define kPluginVersionMinor 12
 
 #define kSupportsTiles false
 #define kSupportsMultiResolution false
@@ -47,6 +47,14 @@ static std::atomic<uint64_t> nextOwner{1};
 
 static bool SameBounds(OfxRectI a, OfxRectI b) {
     return a.x1 == b.x1 && a.y1 == b.y1 && a.x2 == b.x2 && a.y2 == b.y2;
+}
+
+static bool IsPulldown32(double period) {
+    return std::abs(period - 2.5) < 0.01;
+}
+
+static bool IsUpsampleFollow(double period) {
+    return period > 1.0 + 1e-4;
 }
 
 static bool ValidImage(OFX::Image* image) {
@@ -128,6 +136,7 @@ void MaxineVFGProcessor::processImagesCUDA() {
     }
     if (_passthrough || !in1 || in0 == in1) {
         if (trace) *trace << (_passthrough ? " result=passthrough" : " result=same-buffer");
+        MaxineEngine::Instance().NotePassthrough(width, height, _quality, _timelineTime, owner);
         LaunchCopyRGBA32F(_pCudaStream, width, height, in0, rb0, out, rbOut);
         return;
     }
@@ -199,8 +208,7 @@ public:
 private:
     const uint64_t owner = nextOwner++;
     FrameMapResult computeMappingAt(double time, double& period) const;
-    std::mutex phaseMutex;
-    PulldownPhase phaseTracker;
+    OFX::DoubleParam* m_Offset = nullptr;
     OFX::IntParam* m_Phase = nullptr;
     void updateParamStates(double time);
 
@@ -230,6 +238,7 @@ MaxineVFGPlugin::MaxineVFGPlugin(OfxImageEffectHandle p_Handle)
     m_Quality = fetchChoiceParam(kParamQuality);
     m_AutoShotChange = fetchBooleanParam(kParamAutoShotChange);
     m_CutSensitivity = fetchDoubleParam(kParamCutSensitivity);
+    m_Offset = fetchDoubleParam("sourceClockOffset");
     m_Phase = fetchIntParam(kParamPhase);
     m_Diagnostic = fetchBooleanParam(kParamDiagnostic);
     m_ForceCut = fetchBooleanParam(kParamForceCut);
@@ -297,10 +306,10 @@ FrameMapResult MaxineVFGPlugin::computeMappingAt(double time, double& period) co
 void MaxineVFGPlugin::getFramesNeeded(const OFX::FramesNeededArguments& p_Args, OFX::FramesNeededSetter& p_Setter) {
     double period = 0;
     const FrameMapResult map = computeMappingAt(p_Args.time, period);
-    if (std::abs(period - 2.5) < 1e-6 || std::abs(period - 1.) < 1e-6) {
+    if (IsUpsampleFollow(period) || std::abs(period - 1.) < 1e-6) {
         const auto range = m_SrcClip->getFrameRange();
-        OfxRangeD frames{std::max(range.min, p_Args.time - (period < 2 ? 2. : 0.)),
-                         std::min(range.max, p_Args.time + 1.)};
+        OfxRangeD frames{std::max(range.min, p_Args.time - (IsUpsampleFollow(period) ? 1. : 2.)),
+                         std::min(range.max, p_Args.time + (IsUpsampleFollow(period) ? 2. : 1.))};
         p_Setter.setFramesNeeded(*m_SrcClip, frames);
         return;
     }
@@ -329,6 +338,31 @@ void MaxineVFGPlugin::render(const OFX::RenderArguments& p_Args) {
         trace << "instance=" << owner << " t=" << p_Args.time << " mode=" << mode
               << " cuda=" << p_Args.isEnabledCudaRender << " fps=" << m_DstClip->getFrameRate()
               << " mapped=" << m_SrcClip->getFrameRate();
+        static std::atomic<uint64_t> request{0};
+        trace << " version=1.12 request=" << ++request
+              << " sequential=" << p_Args.sequentialRenderStatus
+              << " interactive=" << p_Args.interactiveRenderStatus
+              << " draft=" << p_Args.renderQualityDraft
+              << " scale=" << p_Args.renderScale.x << "/" << p_Args.renderScale.y
+              << " context=" << int(getContext());
+        if (auto host=OFX::getImageEffectHostDescription()) {
+            const auto& contexts=host->_supportedContexts;
+            trace << " temporal=" << host->temporalClipAccess
+                  << " retimerAdvertised=" << (std::find(contexts.begin(),contexts.end(),
+                      OFX::eContextRetimer)!=contexts.end());
+        }
+        try {
+            const auto range=m_SrcClip->getFrameRange();
+            const auto output=m_DstClip->getFrameRange();
+            trace << " range=" << range.min << "/" << range.max
+                  << " outputRange=" << output.min << "/" << output.max;
+        } catch (...) { trace << " rangeUnavailable=1"; }
+        try {
+            double rate=m_SrcClip->getUnmappedFrameRate();
+            trace << " unmapped=" << rate;
+            auto raw=m_SrcClip->getUnmappedFrameRange();
+            trace << " unmappedRange=" << raw.min << "/" << raw.max;
+        } catch (...) { trace << " unmappedUnavailable=1"; }
     }
     std::unique_ptr<OFX::Image> dst(m_DstClip->fetchImage(p_Args.time));
     if (!dst) {
@@ -344,43 +378,67 @@ void MaxineVFGPlugin::render(const OFX::RenderArguments& p_Args) {
     double period = 0;
     auto map = computeMappingAt(p_Args.time, period);
     trace << " period=" << period;
-    if (std::abs(period - 2.5) < 1e-6) {
+
+    int quality = 2;
+    bool autoShot = true;
+    double cutSensitivity = kDefaultCutSensitivity;
+    bool forceCut = false;
+    m_Quality->getValueAtTime(p_Args.time, quality);
+    m_AutoShotChange->getValueAtTime(p_Args.time, autoShot);
+    m_CutSensitivity->getValueAtTime(p_Args.time, cutSensitivity);
+    m_ForceCut->getValueAtTime(p_Args.time, forceCut);
+
+    if (IsUpsampleFollow(period)) {
         const auto range = m_SrcClip->getFrameRange();
-        src0.reset(m_SrcClip->fetchImage(p_Args.time));
-        if (!ValidImage(src0.get())) OFX::throwSuiteStatusException(kOfxStatFailed);
+        const double t = p_Args.time;
         int phase = -1;
-        m_Phase->getValueAtTime(p_Args.time, phase);
-        const int tick = static_cast<int>(std::llround(p_Args.time));
-        if (phase < 0) {
-            std::lock_guard<std::mutex> lock(phaseMutex);
-            phase = phaseTracker.origin();
-            if (phase < 0) {
-                const auto b = src0->getBounds();
-                const int w = b.x2-b.x1, h = b.y2-b.y1;
-                unsigned fingerprint = 2166136261u;
-                bool ok = true;
-                if (p_Args.isEnabledCudaRender) {
-                    ComparisonTrace sample;
-                    auto data = static_cast<const float*>(src0->getPixelData());
-                    int pitch = src0->getRowBytes();
-                    ok = MaxineEngine::Instance().FramesIdenticalCUDA(
-                        p_Args.pCudaStream,w,h,data,pitch,data,pitch,&sample);
-                    fingerprint = sample.current;
-                } else {
-                    for (int j = 0; j < CutStats::count; ++j) {
-                        auto pixel = static_cast<const unsigned char*>(src0->getPixelAddress(
-                            b.x1 + CutStats::x(j,w), b.y1 + CutStats::y(j,h)));
-                        for (int c = 0; c < 16; ++c) fingerprint = (fingerprint ^ pixel[c]) * 16777619u;
-                    }
+        if (IsPulldown32(period)) m_Phase->getValueAtTime(t,phase);
+        double offset = 0;
+        m_Offset->getValueAtTime(t,offset);
+        map = MapClock(t,range.max,period,offset,phase);
+        trace << " phase=" << phase << " offset=" << offset << " clockAlpha=" << map.alpha;
+        src0.reset(m_SrcClip->fetchImage(t));
+        if (!ValidImage(src0.get())) OFX::throwSuiteStatusException(kOfxStatFailed);
+        if (autoShot && !forceCut && t+1 <= range.max) {
+            auto cut = [&](OFX::Image* a, OFX::Image* b) {
+                if (!ValidImage(a) || !ValidImage(b) || !SameBounds(a->getBounds(), b->getBounds())) return false;
+                auto r = a->getBounds();
+                int w=r.x2-r.x1, h=r.y2-r.y1;
+                if (p_Args.isEnabledCudaRender)
+                    return MaxineEngine::Instance().CutGridCUDA(p_Args.pCudaStream,w,h,
+                        static_cast<const float*>(a->getPixelData()),a->getRowBytes(),
+                        static_cast<const float*>(b->getPixelData()),b->getRowBytes(),float(cutSensitivity));
+                CutStats stats{};
+                for (int i=0;i<CutStats::count;++i) {
+                    int x=r.x1+CutStats::x(i,w), y=r.y1+CutStats::y(i,h);
+                    auto pa=static_cast<const float*>(a->getPixelAddress(x,y));
+                    auto pb=static_cast<const float*>(b->getPixelAddress(x,y));
+                    if (pa && pb) stats.sample(pa,pb);
                 }
-                if (ok) phase = phaseTracker.observe(tick, fingerprint);
-                trace << " sample=" << fingerprint << " valid=" << ok;
+                return stats.cut(float(cutSensitivity));
+            };
+            src1.reset(m_SrcClip->fetchImage(t+1));
+            double clockPeriod = phase>=0 ? 2.5 : period;
+            if (cut(src0.get(),src1.get())) {
+                map.alpha=OutgoingAlpha(map.alpha,clockPeriod,true);
+                map.passthrough=t-1<range.min || map.alpha>=1.f;
+                src1.reset();
+                if (!map.passthrough) {
+                    map.currentIsRight=true;
+                    map.fetchT0=t-1;
+                    map.fetchT1=t;
+                    src1=std::move(src0);
+                }
+                trace << " outgoing=last";
+            } else if (!map.passthrough && ValidImage(src1.get()) && t+2<=range.max) {
+                std::unique_ptr<OFX::Image> future(m_SrcClip->fetchImage(t+2));
+                if (cut(src1.get(),future.get())) {
+                    map.alpha=OutgoingAlpha(map.alpha,clockPeriod,false);
+                    trace << " outgoing=penultimate";
+                }
             }
+            if (map.passthrough) src1.reset();
         }
-        trace << " phase=" << phase;
-        if (phase < 0) phase = PulldownPhase::cycle(int(std::llround(range.min)),0);
-        map = MapPulldown(p_Args.time, range.max, phase);
-        trace << " step=" << PulldownPhase::cycle(tick,phase);
     }
     if (std::abs(period - 1.) < 1e-6) {
         // Native-rate animation on twos: only interpolate the second exposure.
@@ -450,11 +508,11 @@ void MaxineVFGPlugin::render(const OFX::RenderArguments& p_Args) {
             }
         } else {
             if (map.currentIsRight) {
-                src1.reset(m_SrcClip->fetchImage(map.fetchT1));
+                if (!src1) src1.reset(m_SrcClip->fetchImage(map.fetchT1));
                 src0.reset(m_SrcClip->fetchImage(map.fetchT0));
             } else {
                 if (!src0) src0.reset(m_SrcClip->fetchImage(map.fetchT0));
-                src1.reset(m_SrcClip->fetchImage(map.fetchT1));
+                if (!src1) src1.reset(m_SrcClip->fetchImage(map.fetchT1));
             }
             if (!src0 && src1) {
                 src0 = std::move(src1);
@@ -481,15 +539,6 @@ void MaxineVFGPlugin::render(const OFX::RenderArguments& p_Args) {
         OFX::throwSuiteStatusException(kOfxStatErrValue);
     }
 
-    int quality = 2;
-    bool autoShot = true;
-    double cutSensitivity = kDefaultCutSensitivity;
-    bool forceCut = false;
-    m_Quality->getValueAtTime(p_Args.time, quality);
-    m_AutoShotChange->getValueAtTime(p_Args.time, autoShot);
-    m_CutSensitivity->getValueAtTime(p_Args.time, cutSensitivity);
-    m_ForceCut->getValueAtTime(p_Args.time, forceCut);
-
     MaxineVFGProcessor proc(*this);
     trace << " alpha=" << alpha << " pass=" << passthrough << " autoCut=" << autoShot
           << " forceCut=" << forceCut << " quality=" << quality;
@@ -501,6 +550,53 @@ void MaxineVFGPlugin::render(const OFX::RenderArguments& p_Args) {
     proc.setRenderWindow(p_Args.renderWindow);
     proc.setParams(alpha, passthrough, quality, autoShot, static_cast<float>(cutSensitivity), forceCut, p_Args.time);
     proc.process();
+    if (!trace.enabled || !IsUpsampleFollow(period)) return;
+
+    // Inspect the actual pair and output after rendering. Additional host
+    // requests are read-only and never participate in frame selection.
+    auto describeImage=[&](const char* label, OFX::Image* image) {
+        trace << " " << label << "=";
+        if (!ValidImage(image)) { trace << "missing"; return; }
+        auto r=image->getBounds();
+        int w=r.x2-r.x1,h=r.y2-r.y1;
+        if (p_Args.isEnabledCudaRender) {
+            ComparisonTrace pair;
+            auto data=static_cast<const float*>(image->getPixelData());
+            int pitch=image->getRowBytes();
+            if (MaxineEngine::Instance().FramesIdenticalCUDA(p_Args.pCudaStream,
+                    w,h,data,pitch,data,pitch,&pair)) trace << pair.current;
+            else trace << "probe-error";
+        } else {
+            unsigned hash=2166136261u;
+            for(int i=0;i<CutStats::count;++i) {
+                auto p=static_cast<const unsigned char*>(image->getPixelAddress(
+                    r.x1+CutStats::x(i,w),r.y1+CutStats::y(i,h)));
+                if(!p) { trace << "missing"; return; }
+                for(int j=0;j<16;++j) hash=(hash^p[j])*16777619u;
+            }
+            trace << hash;
+        }
+    };
+    try {
+        describeImage("left",src0.get());
+        describeImage("right",src1.get());
+        describeImage("output",dst.get());
+        auto range=m_SrcClip->getFrameRange();
+        auto sample=[&](const char* label,double delta) {
+            const double time=p_Args.time+delta;
+            if(time<range.min || time>range.max) { trace << " " << label << "=outside"; return; }
+            try {
+                std::unique_ptr<OFX::Image> img(m_SrcClip->fetchImage(time));
+                describeImage(label,img.get());
+            } catch (...) { trace << " " << label << "=unsupported"; }
+        };
+        sample("prev",-1.);
+        sample("minusHalf",-.5);
+        sample("current",0.);
+        sample("plusHalf",.5);
+        sample("next",1.);
+        sample("next2",2.);
+    } catch (...) { trace << " probeUnavailable=1"; }
 }
 
 MaxineVFGPluginFactory::MaxineVFGPluginFactory()
@@ -574,7 +670,8 @@ void MaxineVFGPluginFactory::describeInContext(OFX::ImageEffectDescriptor& p_Des
     manualSrc->setDefault(24.0);
     manualSrc->setRange(1.0, 240.0);
     manualSrc->setDisplayRange(12.0, 60.0);
-    manualSrc->setIncrement(0.01);
+    manualSrc->setIncrement(0.001);
+    manualSrc->setDigits(3);
     page->addChild(*manualSrc);
 
     auto* quality = p_Desc.defineChoiceParam(kParamQuality);
@@ -609,16 +706,27 @@ void MaxineVFGPluginFactory::describeInContext(OFX::ImageEffectDescriptor& p_Des
 
     auto* phase = p_Desc.defineIntParam(kParamPhase);
     phase->setLabel("3:2 Phase");
-    phase->setHint("-1 learns during playback. For fixed timing enter the first OFX frame of a three-frame hold modulo 5.");
+    phase->setHint("-1 uses OFX time, source rate and Cadence Offset. For fixed timing enter the first OFX frame of a three-frame hold modulo 5.");
     phase->setRange(-1,4);
     phase->setDisplayRange(-1,4);
     phase->setDefault(-1);
     phase->setAnimates(false);
     page->addChild(*phase);
 
+    auto* offset = p_Desc.defineDoubleParam("sourceClockOffset");
+    offset->setLabel("Cadence Offset");
+    offset->setHint("Source-frame fraction added to the OFX source clock. Ignored for a fixed 3:2 Phase.");
+    offset->setRange(0.,1.);
+    offset->setDisplayRange(0.,1.);
+    offset->setDigits(5);
+    offset->setIncrement(.001);
+    offset->setDefault(0.);
+    offset->setAnimates(false);
+    page->addChild(*offset);
+
     auto* diagnostic = p_Desc.defineBooleanParam(kParamDiagnostic);
     diagnostic->setLabel("Diagnostic Mode");
-    diagnostic->setHint("Log frame requests and render decisions to %LOCALAPPDATA%\\MaxineVFG-trace.log. Disable after testing.");
+    diagnostic->setHint("Probe neighboring and half-frame images and log timing and render decisions to %LOCALAPPDATA%\\MaxineVFG-trace.log. Disable after testing.");
     diagnostic->setDefault(false);
     diagnostic->setAnimates(false);
     page->addChild(*diagnostic);

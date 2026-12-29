@@ -203,9 +203,9 @@ bool MaxineEngine::EnsureLoaded(std::string* errOut) {
     return true;
 }
 
-MaxineEngine::Slot* MaxineEngine::GetOrCreateSlot(int width, int height, int quality, std::string* errOut) {
+MaxineEngine::Slot* MaxineEngine::GetOrCreateSlot(int width, int height, int quality, std::string* errOut, bool sdkCuts) {
     for (auto& s : slots_) {
-        if (s->width == width && s->height == height && s->quality == quality) {
+        if (s->width == width && s->height == height && s->quality == quality && s->sdkCuts == sdkCuts) {
             s->lastUsedTick = ++useTick_;
             return s.get();
         }
@@ -227,6 +227,7 @@ MaxineEngine::Slot* MaxineEngine::GetOrCreateSlot(int width, int height, int qua
     slot->width = width;
     slot->height = height;
     slot->quality = quality;
+    slot->sdkCuts = sdkCuts;
     slot->lastUsedTick = ++useTick_;
 
     const size_t pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
@@ -268,7 +269,7 @@ MaxineEngine::Slot* MaxineEngine::GetOrCreateSlot(int width, int height, int qua
     rc |= fnNvVFX_SetU32_(slot->effect, "InputWidth", static_cast<uint32_t>(width));
     rc |= fnNvVFX_SetU32_(slot->effect, "InputHeight", static_cast<uint32_t>(height));
     rc |= fnNvVFX_SetU32_(slot->effect, "Mode", static_cast<uint32_t>(quality));
-    rc |= fnNvVFX_SetU32_(slot->effect, "AutomaticShotChangeDetectionEnabled", 0u);
+    rc |= fnNvVFX_SetU32_(slot->effect, "AutomaticShotChangeDetectionEnabled", sdkCuts ? 1u : 0u);
     if (rc != 0) {
         DestroySlot(*slot);
         if (errOut) *errOut = "NvVFX parameter setup failed before Load.";
@@ -290,6 +291,21 @@ MaxineEngine::Slot* MaxineEngine::GetOrCreateSlot(int width, int height, int qua
     Slot* ptr = slot.get();
     slots_.push_back(std::move(slot));
     return ptr;
+}
+
+extern void LaunchCutGrid(void*, int, int, const float*, int, const float*, int, float, FrameProbeResult*);
+
+bool MaxineEngine::CutGridCUDA(void* stream, int w, int h, const float* a, int ar,
+                               const float* b, int br, float sensitivity) {
+    if (!a || !b || a==b || !ValidStride(w,h,ar) || !ValidStride(w,h,br)) return false;
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!d_probe_ && cudaMalloc(&d_probe_,sizeof(FrameProbeResult))!=cudaSuccess) return false;
+    FrameProbeResult probe{};
+    LaunchCutGrid(stream,w,h,a,ar,b,br,sensitivity,d_probe_);
+    auto st = static_cast<cudaStream_t>(stream);
+    return cudaGetLastError()==cudaSuccess &&
+        cudaMemcpyAsync(&probe,d_probe_,sizeof(probe),cudaMemcpyDeviceToHost,st)==cudaSuccess &&
+        cudaStreamSynchronize(st)==cudaSuccess && (probe.flags & 1u);
 }
 
 bool MaxineEngine::FramesIdenticalCUDA(
@@ -335,11 +351,36 @@ bool MaxineEngine::FramesIdenticalCUDA(
     if (trace) {
         trace->status = res[0] ? "different" : "equal";
         trace->current = res[1];
+
         trace->neighbor = res[2];
         std::memcpy(&trace->maxRGB, res + 3, sizeof(float));
         std::memcpy(&trace->maxAlpha, res + 4, sizeof(float));
     }
     return res[0] == 0;
+}
+
+void MaxineEngine::NotePassthrough(
+    int width,
+    int height,
+    int quality,
+    double timelineTime,
+    uint64_t owner)
+{
+    if (timelineTime <= -1e8) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto& s : slots_) {
+        if (s->width == width && s->height == height && s->quality == quality && !s->sdkCuts) {
+            if (!s->resetPending && s->lastTime != -1e9 &&
+                s->owner == owner && std::abs(timelineTime - s->lastTime - 1.) <= 1e-6) {
+                s->lastTime = timelineTime;
+            } else {
+                s->lastTime = timelineTime;
+                s->owner = owner;
+                s->resetPending = true;
+            }
+            break;
+        }
+    }
 }
 
 bool MaxineEngine::InterpolateRGBA32F(
@@ -359,7 +400,7 @@ bool MaxineEngine::InterpolateRGBA32F(
     int in0RowBytes,
     int in1RowBytes,
     int outRowBytes,
-    double timelineTime, uint64_t owner, const char** decision)
+    double timelineTime, uint64_t owner, const char** decision, bool sdkCuts)
 {
     if (!d_in0 || !d_in1 || !d_out || !ValidStride(width,height,in0RowBytes) ||
         !ValidStride(width,height,in1RowBytes) || !ValidStride(width,height,outRowBytes)) {
@@ -372,7 +413,7 @@ bool MaxineEngine::InterpolateRGBA32F(
 
     std::lock_guard<std::mutex> lock(mu_);
     if (!EnsureLoaded(errOut)) return false;
-    Slot* slot = GetOrCreateSlot(width, height, quality, errOut);
+    Slot* slot = GetOrCreateSlot(width, height, quality, errOut, sdkCuts);
     if (!slot) return false;
 
     const auto stream = slot->inferenceStream;

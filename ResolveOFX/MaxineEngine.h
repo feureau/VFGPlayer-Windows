@@ -41,6 +41,7 @@ inline bool ValidStride(int width, int height, int stride) {
 
 // Populated only for diagnostic renders. No pixels leave the GPU.
 struct ComparisonTrace {
+
     unsigned current = 0, neighbor = 0;
     float maxRGB = 0, maxAlpha = 0;
     const char* status = "unavailable";
@@ -50,6 +51,9 @@ class MaxineEngine {
 public:
     static MaxineEngine& Instance();
 
+    bool CutGridCUDA(void* stream, int w, int h, const float* a, int ar,
+                     const float* b, int br, float sensitivity);
+
     bool FramesIdenticalCUDA(
         void* cudaStream,
         int width,
@@ -58,6 +62,13 @@ public:
         int aRowBytes,
         const float* d_b,
         int bRowBytes, ComparisonTrace* trace = nullptr);
+
+    void NotePassthrough(
+        int width,
+        int height,
+        int quality,
+        double timelineTime,
+        uint64_t owner);
 
     bool InterpolateRGBA32F(
         void* cudaStream,
@@ -76,7 +87,8 @@ public:
         int in0RowBytes = 0,
         int in1RowBytes = 0,
         int outRowBytes = 0,
-        double timelineTime = -1e9, uint64_t owner = 0, const char** decision = nullptr);
+        double timelineTime = -1e9, uint64_t owner = 0, const char** decision = nullptr,
+        bool sdkCuts = false);
 
     void Release();
 
@@ -85,6 +97,7 @@ private:
         int width = 0;
         int height = 0;
         int quality = -1;
+        bool sdkCuts = false;
         uint64_t owner = 0;
         double lastTime = -1e9;
         bool resetPending = false;
@@ -108,7 +121,7 @@ private:
 
     bool LoadLibraries(std::string* errOut);
     bool EnsureLoaded(std::string* errOut);
-    Slot* GetOrCreateSlot(int width, int height, int quality, std::string* errOut);
+    Slot* GetOrCreateSlot(int width, int height, int quality, std::string* errOut, bool sdkCuts);
     void DestroySlot(Slot& slot);
 
     std::mutex mu_, probeMutex_;

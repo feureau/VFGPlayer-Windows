@@ -10,6 +10,7 @@
 class RenderTrace {
     std::ostringstream record;
 public:
+    RenderTrace() { record.precision(15); }
     bool enabled = false;
 
     template<class T> RenderTrace& operator<<(const T& value) {
