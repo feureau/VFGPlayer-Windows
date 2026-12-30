@@ -22,7 +22,7 @@
 #define kPluginDescription "GPU-accelerated frame rate up-conversion and smooth slow motion using NVIDIA Maxine Video Frame Generation."
 #define kPluginIdentifier "com.VFGPlayer.MaxineVFG"
 #define kPluginVersionMajor 1
-#define kPluginVersionMinor 12
+#define kPluginVersionMinor 13
 
 #define kSupportsTiles false
 #define kSupportsMultiResolution false
@@ -36,7 +36,9 @@ constexpr const char* kParamSourceFpsMode = "sourceFpsMode";
 constexpr const char* kParamManualSourceFps = "manualSourceFps";
 constexpr const char* kParamQuality = "quality";
 constexpr const char* kParamAutoShotChange = "autoShotChange";
+constexpr const char* kParamSdkCuts = "useMaxineSdkCuts";
 constexpr const char* kParamCutSensitivity = "cutSensitivity";
+constexpr const char* kParamCadenceMode = "cadenceMode";
 constexpr const char* kParamPhase = "pulldownPhase";
 constexpr const char* kParamDiagnostic = "diagnosticMode";
 constexpr const char* kParamForceCut = "forceCut";
@@ -84,11 +86,12 @@ public:
 
     RenderTrace* trace = nullptr;
     uint64_t owner = 0;
-    void setParams(float alpha, bool passthrough, int quality, bool autoShotChange, float cutSensitivity, bool forceCut, double timelineTime) {
+    void setParams(float alpha, bool passthrough, int quality, bool autoShotChange, bool sdkCuts, float cutSensitivity, bool forceCut, double timelineTime) {
         _alpha = alpha;
         _passthrough = passthrough;
         _quality = quality;
         _autoShotChange = autoShotChange;
+        _sdkCuts = sdkCuts;
         _cutSensitivity = cutSensitivity;
         _forceCut = forceCut;
         _timelineTime = timelineTime;
@@ -102,6 +105,7 @@ private:
     bool _passthrough = true;
     int _quality = 2;
     bool _autoShotChange = true;
+    bool _sdkCuts = true;
     float _cutSensitivity = static_cast<float>(kDefaultCutSensitivity);
     bool _forceCut = false;
     double _timelineTime = -1e9;
@@ -136,7 +140,7 @@ void MaxineVFGProcessor::processImagesCUDA() {
     }
     if (_passthrough || !in1 || in0 == in1) {
         if (trace) *trace << (_passthrough ? " result=passthrough" : " result=same-buffer");
-        MaxineEngine::Instance().NotePassthrough(width, height, _quality, _timelineTime, owner);
+        MaxineEngine::Instance().NotePassthrough(width, height, _quality, _timelineTime, owner, _sdkCuts);
         LaunchCopyRGBA32F(_pCudaStream, width, height, in0, rb0, out, rbOut);
         return;
     }
@@ -144,9 +148,9 @@ void MaxineVFGProcessor::processImagesCUDA() {
     std::string err;
     const char* decision = "unknown";
     if (!MaxineEngine::Instance().InterpolateRGBA32F(
-            _pCudaStream, width, height, _quality, _autoShotChange,
+            _pCudaStream, width, height, _quality, _autoShotChange && !_sdkCuts,
             _alpha, _forceCut, in0, in1, out, &err, _currentIsRight,
-            _cutSensitivity, rb0, rb1, rbOut, _timelineTime, owner, trace ? &decision : nullptr)) {
+            _cutSensitivity, rb0, rb1, rbOut, _timelineTime, owner, trace ? &decision : nullptr, _sdkCuts)) {
         if (trace) *trace << " result=fallback error=" << err;
         OFX::Log::print("MaxineVFG fallback to copy: %s\n", err.c_str());
         LaunchCopyRGBA32F(
@@ -208,6 +212,9 @@ public:
 private:
     const uint64_t owner = nextOwner++;
     FrameMapResult computeMappingAt(double time, double& period) const;
+    std::mutex calibratorMutex;
+    HybridClockCalibrator clockCalibrator;
+    OFX::ChoiceParam* m_CadenceMode = nullptr;
     OFX::DoubleParam* m_Offset = nullptr;
     OFX::IntParam* m_Phase = nullptr;
     void updateParamStates(double time);
@@ -221,6 +228,7 @@ private:
     OFX::DoubleParam* m_ManualSourceFps = nullptr;
     OFX::ChoiceParam* m_Quality = nullptr;
     OFX::BooleanParam* m_AutoShotChange = nullptr;
+    OFX::BooleanParam* m_SdkCuts = nullptr;
     OFX::DoubleParam* m_CutSensitivity = nullptr;
     OFX::BooleanParam* m_Diagnostic = nullptr;
     OFX::BooleanParam* m_ForceCut = nullptr;
@@ -237,7 +245,9 @@ MaxineVFGPlugin::MaxineVFGPlugin(OfxImageEffectHandle p_Handle)
     m_ManualSourceFps = fetchDoubleParam(kParamManualSourceFps);
     m_Quality = fetchChoiceParam(kParamQuality);
     m_AutoShotChange = fetchBooleanParam(kParamAutoShotChange);
+    m_SdkCuts = fetchBooleanParam(kParamSdkCuts);
     m_CutSensitivity = fetchDoubleParam(kParamCutSensitivity);
+    m_CadenceMode = fetchChoiceParam(kParamCadenceMode);
     m_Offset = fetchDoubleParam("sourceClockOffset");
     m_Phase = fetchIntParam(kParamPhase);
     m_Diagnostic = fetchBooleanParam(kParamDiagnostic);
@@ -248,17 +258,29 @@ MaxineVFGPlugin::MaxineVFGPlugin(OfxImageEffectHandle p_Handle)
 
 void MaxineVFGPlugin::updateParamStates(double time) {
     int targetMode = 0;
+    int cadenceMode = 0;
     bool autoShot = true;
+    bool sdkCuts = true;
     m_TargetFpsMode->getValueAtTime(time, targetMode);
+    m_CadenceMode->getValueAtTime(time, cadenceMode);
     m_AutoShotChange->getValueAtTime(time, autoShot);
-    m_ManualTargetFps->setEnabled(targetMode != static_cast<int>(TargetFpsMode::kFollowTimeline));
-    m_CutSensitivity->setEnabled(autoShot);
+    m_SdkCuts->getValueAtTime(time, sdkCuts);
+
+    const bool follow = (targetMode == static_cast<int>(TargetFpsMode::kFollowTimeline));
+    m_ManualTargetFps->setEnabled(!follow);
+    m_CadenceMode->setEnabled(follow);
+    m_Phase->setEnabled(follow && cadenceMode != 0);
+    m_Offset->setEnabled(follow && cadenceMode != 0);
+    m_SdkCuts->setEnabled(autoShot);
+    m_CutSensitivity->setEnabled(autoShot && !sdkCuts);
 }
 
 void MaxineVFGPlugin::changedParam(const OFX::InstanceChangedArgs& p_Args, const std::string& p_ParamName) {
     if (p_ParamName == kParamTargetFpsMode ||
         p_ParamName == kParamSourceFpsMode ||
-        p_ParamName == kParamAutoShotChange) {
+        p_ParamName == kParamCadenceMode ||
+        p_ParamName == kParamAutoShotChange ||
+        p_ParamName == kParamSdkCuts) {
         updateParamStates(p_Args.time);
     }
 }
@@ -308,8 +330,8 @@ void MaxineVFGPlugin::getFramesNeeded(const OFX::FramesNeededArguments& p_Args, 
     const FrameMapResult map = computeMappingAt(p_Args.time, period);
     if (IsUpsampleFollow(period) || std::abs(period - 1.) < 1e-6) {
         const auto range = m_SrcClip->getFrameRange();
-        OfxRangeD frames{std::max(range.min, p_Args.time - (IsUpsampleFollow(period) ? 1. : 2.)),
-                         std::min(range.max, p_Args.time + (IsUpsampleFollow(period) ? 2. : 1.))};
+        OfxRangeD frames{std::max(range.min, p_Args.time - (IsUpsampleFollow(period) ? 0. : 2.)),
+                         std::min(range.max, p_Args.time + 1.)};
         p_Setter.setFramesNeeded(*m_SrcClip, frames);
         return;
     }
@@ -339,7 +361,7 @@ void MaxineVFGPlugin::render(const OFX::RenderArguments& p_Args) {
               << " cuda=" << p_Args.isEnabledCudaRender << " fps=" << m_DstClip->getFrameRate()
               << " mapped=" << m_SrcClip->getFrameRate();
         static std::atomic<uint64_t> request{0};
-        trace << " version=1.12 request=" << ++request
+        trace << " version=1.13 request=" << ++request
               << " sequential=" << p_Args.sequentialRenderStatus
               << " interactive=" << p_Args.interactiveRenderStatus
               << " draft=" << p_Args.renderQualityDraft
@@ -381,63 +403,60 @@ void MaxineVFGPlugin::render(const OFX::RenderArguments& p_Args) {
 
     int quality = 2;
     bool autoShot = true;
+    bool useSdkCuts = true;
     double cutSensitivity = kDefaultCutSensitivity;
     bool forceCut = false;
     m_Quality->getValueAtTime(p_Args.time, quality);
     m_AutoShotChange->getValueAtTime(p_Args.time, autoShot);
+    m_SdkCuts->getValueAtTime(p_Args.time, useSdkCuts);
     m_CutSensitivity->getValueAtTime(p_Args.time, cutSensitivity);
     m_ForceCut->getValueAtTime(p_Args.time, forceCut);
 
     if (IsUpsampleFollow(period)) {
         const auto range = m_SrcClip->getFrameRange();
         const double t = p_Args.time;
-        int phase = -1;
-        if (IsPulldown32(period)) m_Phase->getValueAtTime(t,phase);
-        double offset = 0;
-        m_Offset->getValueAtTime(t,offset);
-        map = MapClock(t,range.max,period,offset,phase);
-        trace << " phase=" << phase << " offset=" << offset << " clockAlpha=" << map.alpha;
         src0.reset(m_SrcClip->fetchImage(t));
         if (!ValidImage(src0.get())) OFX::throwSuiteStatusException(kOfxStatFailed);
-        if (autoShot && !forceCut && t+1 <= range.max) {
-            auto cut = [&](OFX::Image* a, OFX::Image* b) {
-                if (!ValidImage(a) || !ValidImage(b) || !SameBounds(a->getBounds(), b->getBounds())) return false;
-                auto r = a->getBounds();
-                int w=r.x2-r.x1, h=r.y2-r.y1;
-                if (p_Args.isEnabledCudaRender)
-                    return MaxineEngine::Instance().CutGridCUDA(p_Args.pCudaStream,w,h,
-                        static_cast<const float*>(a->getPixelData()),a->getRowBytes(),
-                        static_cast<const float*>(b->getPixelData()),b->getRowBytes(),float(cutSensitivity));
-                CutStats stats{};
-                for (int i=0;i<CutStats::count;++i) {
-                    int x=r.x1+CutStats::x(i,w), y=r.y1+CutStats::y(i,h);
-                    auto pa=static_cast<const float*>(a->getPixelAddress(x,y));
-                    auto pb=static_cast<const float*>(b->getPixelAddress(x,y));
-                    if (pa && pb) stats.sample(pa,pb);
-                }
-                return stats.cut(float(cutSensitivity));
-            };
-            src1.reset(m_SrcClip->fetchImage(t+1));
-            double clockPeriod = phase>=0 ? 2.5 : period;
-            if (cut(src0.get(),src1.get())) {
-                map.alpha=OutgoingAlpha(map.alpha,clockPeriod,true);
-                map.passthrough=t-1<range.min || map.alpha>=1.f;
-                src1.reset();
-                if (!map.passthrough) {
-                    map.currentIsRight=true;
-                    map.fetchT0=t-1;
-                    map.fetchT1=t;
-                    src1=std::move(src0);
-                }
-                trace << " outgoing=last";
-            } else if (!map.passthrough && ValidImage(src1.get()) && t+2<=range.max) {
-                std::unique_ptr<OFX::Image> future(m_SrcClip->fetchImage(t+2));
-                if (cut(src1.get(),future.get())) {
-                    map.alpha=OutgoingAlpha(map.alpha,clockPeriod,false);
-                    trace << " outgoing=penultimate";
+
+        int cadenceMode = 0;
+        m_CadenceMode->getValueAtTime(t, cadenceMode);
+        if (cadenceMode == 0) {
+            const auto b = src0->getBounds();
+            const int w = b.x2 - b.x1, h = b.y2 - b.y1;
+            unsigned fingerprint = 2166136261u;
+            bool ok = true;
+            if (p_Args.isEnabledCudaRender) {
+                ComparisonTrace sample;
+                auto data = static_cast<const float*>(src0->getPixelData());
+                int pitch = src0->getRowBytes();
+                ok = MaxineEngine::Instance().FramesIdenticalCUDA(
+                    p_Args.pCudaStream, w, h, data, pitch, data, pitch, &sample);
+                fingerprint = sample.current;
+            } else {
+                for (int j = 0; j < CutStats::count; ++j) {
+                    auto pixel = static_cast<const unsigned char*>(src0->getPixelAddress(
+                        b.x1 + CutStats::x(j, w), b.y1 + CutStats::y(j, h)));
+                    if (!pixel) { ok = false; break; }
+                    for (int c = 0; c < 16; ++c) fingerprint = (fingerprint ^ pixel[c]) * 16777619u;
                 }
             }
-            if (map.passthrough) src1.reset();
+            double learnedOffset = 0.0;
+            bool isLocked = false;
+            {
+                std::lock_guard<std::mutex> lock(calibratorMutex);
+                if (ok) learnedOffset = clockCalibrator.observe(static_cast<int>(std::llround(t)), fingerprint, period);
+                else learnedOffset = clockCalibrator.offset();
+                isLocked = clockCalibrator.locked();
+            }
+            map = MapClock(t, range.max, period, learnedOffset, -1);
+            trace << " cadence=auto locked=" << isLocked << " offset=" << learnedOffset << " clockAlpha=" << map.alpha;
+        } else {
+            int phase = -1;
+            if (IsPulldown32(period)) m_Phase->getValueAtTime(t, phase);
+            double offset = 0;
+            m_Offset->getValueAtTime(t, offset);
+            map = MapClock(t, range.max, period, offset, phase);
+            trace << " cadence=manual phase=" << phase << " offset=" << offset << " clockAlpha=" << map.alpha;
         }
     }
     if (std::abs(period - 1.) < 1e-6) {
@@ -541,14 +560,14 @@ void MaxineVFGPlugin::render(const OFX::RenderArguments& p_Args) {
 
     MaxineVFGProcessor proc(*this);
     trace << " alpha=" << alpha << " pass=" << passthrough << " autoCut=" << autoShot
-          << " forceCut=" << forceCut << " quality=" << quality;
+          << " sdkCut=" << (autoShot && useSdkCuts) << " forceCut=" << forceCut << " quality=" << quality;
     if (trace.enabled) proc.trace = &trace;
     proc.owner = owner;
     proc.setDstImg(dst.get());
     proc.setSrcImgs(src0.get(), src1.get(), currentIsRight && !passthrough);
     proc.setGPURenderArgs(p_Args);
     proc.setRenderWindow(p_Args.renderWindow);
-    proc.setParams(alpha, passthrough, quality, autoShot, static_cast<float>(cutSensitivity), forceCut, p_Args.time);
+    proc.setParams(alpha, passthrough, quality, autoShot, autoShot && useSdkCuts, static_cast<float>(cutSensitivity), forceCut, p_Args.time);
     proc.process();
     if (!trace.enabled || !IsUpsampleFollow(period)) return;
 
@@ -685,9 +704,16 @@ void MaxineVFGPluginFactory::describeInContext(OFX::ImageEffectDescriptor& p_Des
 
     auto* autoShot = p_Desc.defineBooleanParam(kParamAutoShotChange);
     autoShot->setLabel("Auto Scene Cut Detection");
-    autoShot->setHint("Follow Timeline keeps the original timeline picture at a cut. Retiming modes hold the previous source picture.");
+    autoShot->setHint("Avoids warping across hard cuts (uses Maxine's native SDK detector by default, or the plugin's custom cut hold if unchecked below).");
     autoShot->setDefault(true);
     page->addChild(*autoShot);
+
+    auto* sdkCuts = p_Desc.defineBooleanParam(kParamSdkCuts);
+    sdkCuts->setLabel("Use Maxine Native Cut Detector");
+    sdkCuts->setHint("Enabled by default: lets Maxine's native SDK handle scene cuts directly with no heuristic false positives. Uncheck to opt in to the plugin's custom cut hold and Scene Cut Sensitivity.");
+    sdkCuts->setDefault(true);
+    sdkCuts->setAnimates(false);
+    page->addChild(*sdkCuts);
 
     auto* cutSens = p_Desc.defineDoubleParam(kParamCutSensitivity);
     cutSens->setLabel("Scene Cut Sensitivity");
@@ -703,6 +729,15 @@ void MaxineVFGPluginFactory::describeInContext(OFX::ImageEffectDescriptor& p_Des
     forceCut->setHint("Keyframeable override to force a clean non-interpolated frame at this timestamp.");
     forceCut->setDefault(false);
     page->addChild(*forceCut);
+
+    auto* cadenceMode = p_Desc.defineChoiceParam(kParamCadenceMode);
+    cadenceMode->setLabel("Cadence Timing");
+    cadenceMode->setHint("Auto calibrates the stateless clock automatically from clean repeats (ignoring 60 fps zoom bursts). Manual enables 3:2 Phase and Cadence Offset.");
+    cadenceMode->appendOption("Auto (Calibrated Clock)");
+    cadenceMode->appendOption("Manual (Offset / 3:2 Phase)");
+    cadenceMode->setDefault(0);
+    cadenceMode->setAnimates(false);
+    page->addChild(*cadenceMode);
 
     auto* phase = p_Desc.defineIntParam(kParamPhase);
     phase->setLabel("3:2 Phase");

@@ -112,6 +112,67 @@ void TestFrameMapping() {
         CHECK(!r2.passthrough && Near(r2.alpha, 0.5));
     }
 
+    // 6. HybridClockCalibrator: trimmed 3:2 pulldown + 60 fps Dynamic Zoom bursts + out-of-order jumps + NTSC 23.976->60.
+    CHECK(Near(SnapNTSC(23.976), 24000.0 / 1001.0, 1e-7));
+    CHECK(Near(SnapNTSC(29.97), 30000.0 / 1001.0, 1e-7));
+    for (int trimPhase = 0; trimPhase < 5; ++trimPhase) {
+        HybridClockCalibrator cal;
+        const double P = 2.5;
+        const double trueOff = trimPhase * 0.20;
+        // Out-of-order warm-up covering two full holds
+        const int warmup[] = {277899, 277900, 277902, 277901, 277904, 277903, 277906, 277905};
+        for (int t : warmup) {
+            unsigned pic = 1000u + static_cast<unsigned>(std::floor(t / P + trueOff + 1e-8));
+            cal.observe(t, pic, P);
+        }
+        CHECK(cal.locked());
+        // Sequential run with a 25-frame 60 fps zoom burst (unique hash every tick) in the middle!
+        float prevAlpha = -1.0f;
+        unsigned prevTruePic = 0;
+        for (int t = 277906; t < 278050; ++t) {
+            const unsigned truePic = 1000u + static_cast<unsigned>(std::floor(t / P + trueOff + 1e-8));
+            const bool inZoom = (t >= 277940 && t < 277965);
+            const unsigned obsPic = inZoom ? (900000u + static_cast<unsigned>(t)) : truePic;
+            const double off = cal.observe(t, obsPic, P);
+            const auto m = MapClock(t, 300000, P, off);
+            if (t > 277906) {
+                const bool wrapped = (m.alpha < prevAlpha);
+                const bool changed = (truePic != prevTruePic);
+                CHECK(wrapped == changed);
+            }
+            prevAlpha = m.alpha;
+            prevTruePic = truePic;
+        }
+    }
+
+    // NTSC 23.976 (24000/1001) on 60.0 fps timeline over 2,500 frames + zoom burst:
+    // After the first 1,001-frame NTSC slip narrows the double-precision arc, 0 mismatches remain.
+    {
+        HybridClockCalibrator cal;
+        const double P = 60.0 / SnapNTSC(23.976);
+        const double trueOff = 0.37;
+        float prevAlpha = -1.0f;
+        unsigned prevTruePic = 0;
+        int earlyMismatches = 0;
+        int postConvergeMismatches = 0;
+        for (int t = 277500; t < 280000; ++t) {
+            const unsigned truePic = 5000u + static_cast<unsigned>(std::floor(t / P + trueOff));
+            const bool inZoom = (t >= 278800 && t < 278840);
+            const unsigned obsPic = inZoom ? (800000u + static_cast<unsigned>(t)) : truePic;
+            const double off = cal.observe(t, obsPic, P);
+            const auto m = MapClock(t, 300000, P, off);
+            if (t > 277515 && cal.locked() && !inZoom && !(t - 1 >= 278800 && t - 1 < 278840)) {
+                if ((m.alpha < prevAlpha) != (truePic != prevTruePic)) {
+                    if (t < 278600) ++earlyMismatches;
+                    else ++postConvergeMismatches;
+                }
+            }
+            prevAlpha = m.alpha;
+            prevTruePic = truePic;
+        }
+        CHECK(cal.locked() && Near(cal.offset(), trueOff, 1e-3) && earlyMismatches <= 2 && postConvergeMismatches == 0);
+    }
+
     std::printf("FrameMapping unit tests passed.\n");
 }
 
@@ -353,6 +414,14 @@ void TestMaxineGpu() {
         CHECK(engine.InterpolateRGBA32F(stream,W,H,2,false,.4f,false,d0,d1,dout,&err,
                                         false,.5f,0,0,0,21.0,1,&decision));
         CHECK(std::string(decision) == "inference-after-reset");
+
+        // Default Maxine Native Cut Detector mode (sdkCuts=true) bypasses heuristic cut holds and never double-runs ShotChange=1 on jumps.
+        CHECK(engine.InterpolateRGBA32F(stream,W,H,2,false,.5f,false,d0,d1,dout,&err,
+                                        false,.5f,0,0,0,100.0,1,&decision,true));
+        CHECK(std::string(decision) == "inference");
+        CHECK(engine.InterpolateRGBA32F(stream,W,H,2,false,.5f,false,d0,d1,dout,&err,
+                                        false,.5f,0,0,0,250.0,1,&decision,true));
+        CHECK(std::string(decision) == "inference");
     }
     engine.Release();
     cudaStreamDestroy(other);
@@ -545,6 +614,38 @@ int main(int argc, char** argv) {
     CHECK(last==1.);
     CHECK(MapClock(12,12,2.5,0.).passthrough);
     CHECK(ValidStride(10,2,-160) && !ValidStride(10,2,156));
+    if (argc == 2 && std::string(argv[1]) == "--replay-trace") {
+        // Stdin lines: "<session> <t> <current_hash> <next_hash> <period>"
+        int sess = -1, curSess = -1, t = 0, prevT = -999999;
+        unsigned curH = 0, nextH = 0, prevCurH = 0, prevNextH = 0;
+        double period = 2.5;
+        float prevAlpha = 0.0f;
+        HybridClockCalibrator cal;
+        int totalSteps = 0, mismatches = 0;
+        while (std::scanf("%d %d %u %u %lf", &sess, &t, &curH, &nextH, &period) == 5) {
+            if (sess != curSess) {
+                cal = HybridClockCalibrator{};
+                curSess = sess;
+                prevT = -999999;
+            }
+            const double off = cal.observe(t, curH, period);
+            const auto m = MapClock(t, 1e9, period, off);
+            if (t == prevT + 1) {
+                const bool isZoomTick = (prevCurH != curH && prevNextH != curH);
+                if (!isZoomTick) {
+                    ++totalSteps;
+                    if ((m.alpha < prevAlpha) != (prevCurH != curH)) ++mismatches;
+                }
+            }
+            prevT = t;
+            prevCurH = curH;
+            prevNextH = nextH;
+            prevAlpha = m.alpha;
+        }
+        std::printf("trace_replay steps=%d mismatches=%d locked=%d final_offset=%.5f\n",
+                    totalSteps, mismatches, int(cal.locked()), cal.offset());
+        return (totalSteps > 0 && mismatches == 0) ? 0 : 1;
+    }
     if (argc == 2 && std::string(argv[1]) == "--trace-test") {
         RenderTrace trace;
         trace.enabled = true;

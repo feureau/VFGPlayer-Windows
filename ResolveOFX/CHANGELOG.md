@@ -17,6 +17,7 @@ This reconstruction uses the Git revisions in [Build history](BUILD_HISTORY.md),
 | 1.10 | Provisional origin and earlier response to extra exposures | Binary and notes. Seeking could produce a different initial phase |
 | 1.11 | Timestamp-based clock, manual offset and extended outgoing interpolation | Binary and notes. Trim alignment still matters |
 | 1.12 | Added host capabilities, render flags, input/output fingerprints and fractional probes. Compared SDK and custom cut handling in the existing test harness | Source and binary. Kept the custom cut guard because the SDK selected the incoming picture at 75% in one hard-cut sample |
+| 1.13 | Added `HybridClockCalibrator` (auto-calibrating double-precision circular arc from clean `prevHeld && nextHeld` transitions, immune to 60 fps zoom bursts and out-of-order renders), NTSC rate snapping (`23.976` → `24000/1001`), defaulted `Use Maxine Native Cut Detector` to `On` (eliminating heuristic false-cut triggers and double-run `ShotChange = 1` resets by default, with custom cut hold opt-in), made manual `Cadence Timing` opt-in, and removed `OutgoingAlpha` (`t + 2` pre-cut lookahead bounce) | Source, binary (`logs/v1.13`) and `--replay-trace` against 2,338 captured `v1.12` Resolve renders (`0 / 1,629` consecutive-step mismatches vs `544` in `v1.12`). Verify live playback and export in Resolve |
 
 ## Maintaining this file
 

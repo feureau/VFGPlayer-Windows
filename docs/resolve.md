@@ -36,11 +36,13 @@ To remove the effect, close Resolve and move only the MaxineVFG bundle out of th
 | Source Frame Rate | Auto (Clip FPS) | Reads unmapped then mapped clip rates. Manual uses the field below |
 | Manual / Auto Fallback FPS | 24 | 1–240. When Auto sees only the timeline rate, a lower fallback is used on timelines at 47 fps or higher |
 | Quality | High | Low, Medium or High. Try Medium for preview |
-| Auto Scene Cut Detection | On | Holds the appropriate picture when a hard cut is detected |
-| Scene Cut Sensitivity | **0.550** | 0–1 in 0.05 increments. Raise it for missed cuts, lower it if motion triggers false cuts |
+| Auto Scene Cut Detection | On | Enables scene cut handling (uses Maxine's native SDK detector by default) |
+| Use Maxine Native Cut Detector | On | Delegates cut detection directly to Maxine's SDK (no heuristic false positives or double-run `ShotChange = 1` resets). Uncheck to opt in to the plugin's custom cut hold |
+| Scene Cut Sensitivity | **0.550** | 0–1 in 0.05 increments (enabled when Use Maxine Native Cut Detector is unchecked). Raise for missed cuts, lower if motion triggers false cuts |
 | Force Scene Cut | Off | Keyframe a hold across a specific transition. Turn it back off after the transition |
-| 3:2 Phase | −1 | Use the source clock. Values 0–4 fix a repeating 3:2 pattern |
-| Cadence Offset | 0 | Fraction of a source frame added to the source clock. Fixed phases ignore it |
+| Cadence Timing | Auto (Calibrated Clock) | Auto calibrates the stateless clock from clean repeat transitions (ignoring 60 fps zoom bursts). Manual enables 3:2 Phase and Cadence Offset |
+| 3:2 Phase | −1 | Active in Manual Cadence Timing. Values 0–4 fix a repeating 3:2 pattern |
+| Cadence Offset | 0 | Active in Manual Cadence Timing. Fraction of a source frame added to the source clock |
 | Diagnostic Mode | Off | Writes render decisions to a [local log](diagnostics.md). Disable after testing |
 
 Resolve may also show its own controls such as Use Alpha. Saved project settings can differ from the defaults above.

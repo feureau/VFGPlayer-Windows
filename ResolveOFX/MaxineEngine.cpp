@@ -364,12 +364,13 @@ void MaxineEngine::NotePassthrough(
     int height,
     int quality,
     double timelineTime,
-    uint64_t owner)
+    uint64_t owner,
+    bool sdkCuts)
 {
     if (timelineTime <= -1e8) return;
     std::lock_guard<std::mutex> lock(mu_);
     for (auto& s : slots_) {
-        if (s->width == width && s->height == height && s->quality == quality && !s->sdkCuts) {
+        if (s->width == width && s->height == height && s->quality == quality && s->sdkCuts == sdkCuts) {
             if (!s->resetPending && s->lastTime != -1e9 &&
                 s->owner == owner && std::abs(timelineTime - s->lastTime - 1.) <= 1e-6) {
                 s->lastTime = timelineTime;
@@ -471,10 +472,10 @@ bool MaxineEngine::InterpolateRGBA32F(
     LaunchPackRGBA32FToRGB10A2(stream, width, height, d_in1, in1RowBytes, slot->d_src1, rangeLo, rangeHi);
 
     const int rcMult = fnNvVFX_SetU32_(slot->effect, "FrameMultiplier", 0);
-    // Maxine holds an endpoint on a ShotChange run. Discard that output
-    // and render the requested timestep normally on the same ordered stream.
-    if (reset && (fnNvVFX_SetU32_(slot->effect, "ShotChange", 1u) ||
-                  fnNvVFX_Run_(slot->effect, 0))) {
+    // Maxine holds an endpoint on a ShotChange run. When not using Maxine's native
+    // automatic shot-change detector, discard that reset output on genuine jumps.
+    if (!sdkCuts && reset && (fnNvVFX_SetU32_(slot->effect, "ShotChange", 1u) ||
+                              fnNvVFX_Run_(slot->effect, 0))) {
         cudaStreamSynchronize(stream);
         if (errOut) *errOut = "Maxine shot reset failed.";
         return false;
@@ -498,7 +499,7 @@ bool MaxineEngine::InterpolateRGBA32F(
         d_in0, in0RowBytes, d_in1, in1RowBytes,
         timestep, rangeLo, rangeHi, d_out, outRowBytes);
     if (!check(cudaStreamSynchronize(stream)) || !check(cudaGetLastError())) return false;
-    if (decision) *decision = reset ? "inference-after-reset" : "inference";
+    if (decision) *decision = (!sdkCuts && reset) ? "inference-after-reset" : "inference";
     slot->lastTime = timelineTime;
     slot->owner = owner;
     slot->resetPending = false;

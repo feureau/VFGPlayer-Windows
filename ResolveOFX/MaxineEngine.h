@@ -68,7 +68,8 @@ public:
         int height,
         int quality,
         double timelineTime,
-        uint64_t owner);
+        uint64_t owner,
+        bool sdkCuts = false);
 
     bool InterpolateRGBA32F(
         void* cudaStream,

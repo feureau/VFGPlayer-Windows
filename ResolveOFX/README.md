@@ -9,12 +9,12 @@ Native C++17 + CUDA OpenFX (`OFX`) plugin wrapping NVIDIA Maxine `VideoFrameGene
 ## Features
 
 - **Target Frame Rate** (`Follow Timeline` by default):
-  - **Follow Timeline:** Uses the OFX timestamp and the adjacent source picture for frame-rate conversion.
+  - **Follow Timeline:** Renders via a stateless clock whose trim offset is automatically calibrated (`Cadence Timing = Auto`) from clean repeat transitions (`prevHeld && nextHeld`), staying immune to 60 fps Dynamic Zoom bursts and out-of-order caching. Manual `3:2 Phase` and `Cadence Offset` remain available as opt-in (`Cadence Timing = Manual`).
   - **Manual (Slow Motion):** Smooth AI slow motion using `Manual Target FPS` (e.g., `24` fps clip with `120` target = 5× slow motion on a 24 fps timeline).
   - **Manual (Custom Cadence):** Quantizes output to a custom intermediate cadence (`Manual Target FPS`).
-- **Source Frame Rate:** `Auto (Clip FPS)` by default, or `Manual` override.
+- **Source Frame Rate:** `Auto (Clip FPS)` by default, or `Manual` override (automatically snaps `23.976`/`23.98` to exact `24000/1001` and `29.97` to `30000/1001`).
 - **Quality:** `Low`, `Medium`, `High` (default).
-- **Auto Scene Cut Detection & Controls:** Avoids warping across hard cuts (preserving Resolve's current frame in Follow Timeline or holding the previous source frame in retiming modes), automatically passes through identical/static frames, and provides **Scene Cut Sensitivity** (default 0.550, adjustable for subtle or letterboxed cuts) plus a keyframeable **Force Scene Cut** override.
+- **Auto Scene Cut Detection & Controls:** Delegates scene cuts natively to Maxine's SDK by default (**Use Maxine Native Cut Detector = On**, avoiding heuristic false positives on fast motion and skipping double-run `ShotChange = 1` resets). Uncheck **Use Maxine Native Cut Detector** to opt in to the plugin's custom current-picture cut hold and **Scene Cut Sensitivity** (`0.550`), or keyframe **Force Scene Cut** on a specific frame.
 - **HDR & wide-gamut CUDA pipeline:** Respects Resolve's `rowBytes` stride, preserves `< 0` and `> 1.0` HDR headroom when packing/unpacking `RGB10A2` on GPU, caches up to 3 `(width, height, quality)` TensorRT slots, and signals `ShotChange` across cuts and timeline jumps.
 
 > **Playback tip:** `High` quality averages ~58 ms/frame at 1080p on an RTX 4070 SUPER (~17 fps uncached), whereas `Medium` averages ~8 ms/frame (~125 fps). Enable **Playback → Render Cache → Smart** in Resolve when previewing `High` on a 60 fps timeline, or preview in `Medium` and switch to `High` for final render.
